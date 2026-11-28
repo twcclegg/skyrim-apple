@@ -486,7 +486,7 @@ static float g_ui_k[2][2];  // [view][x, y]
  * after the final image) go to a transparent RGBA target of the back buffer's size instead, and that target goes to
  * the compositor beside the frame (dxvk_present_tap_set_hud), which shows it as a flat layer ahead of the frame's
  * camera. Then the depth mesh never moves it: before, panning tore the reticle in two (each pixel was placed at the
- * depth of the scene behind it). Stereo HUD offsets are off with it (the layer is drawn once, as a plane).
+ * depth of the scene behind it). Stereo HUD offsets are off for draws into it (the layer is drawn once, as a plane).
  *  - Only while the immersive layer has the present tap to itself (skyrim_hud_layer_exclusive, from
  *    ipad/immersive_bridge.mm), decided at each frame's first ui draw. Otherwise the window shows the game, and the
  *    interface stays in the picture as before.
@@ -1063,8 +1063,12 @@ void d3d_passes_draw(uint32_t prims) {
     g_last_class = k;
     if (k == PASS_UI && hud_layer_on()) hud_layer_draw(g_pass_device);
     else if (g_hud_blend_on) hud_blend_restore(g_pass_device);
-    if (!hud_layer_on() && (g_ui_k[0][0] != 0 || g_ui_k[1][0] != 0 || g_ui_k[0][1] != 0 || g_ui_k[1][1] != 0) && (k == PASS_UI) != g_ui_shift_on) {
-        g_ui_shift_on = k == PASS_UI;
+    // The stereo interface offsets, except for draws that went to the LB_HUD_LAYER target (the compositor places
+    // that as a plane). With the switch set but the interface still in the picture (the window, or no target), they
+    // apply as without it.
+    const bool ui_shift = k == PASS_UI && !g_hud_used;
+    if ((g_ui_k[0][0] != 0 || g_ui_k[1][0] != 0 || g_ui_k[0][1] != 0 || g_ui_k[1][1] != 0) && ui_shift != g_ui_shift_on) {
+        g_ui_shift_on = ui_shift;
         const float on0[4] = {g_ui_shift_on ? g_ui_k[0][0] : 0.0f, g_ui_shift_on ? g_ui_k[0][1] : 0.0f, 0, 0},
                     on1[4] = {g_ui_shift_on ? g_ui_k[1][0] : 0.0f, g_ui_shift_on ? g_ui_k[1][1] : 0.0f, 0, 0};
         dxvk_stereo_set_view_ui_offsets(on0, on1);
