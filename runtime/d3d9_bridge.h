@@ -47,6 +47,7 @@ void d3d_passes_draw(uint32_t prims, int up_stride);
 void d3d_passes_target(IDirect3DDevice9 *d);   // after the render target 0 or the depth-stencil surface changed
 void d3d_passes_clear(uint32_t flags);         // before a Clear, with its D3DCLEAR_* flags
 void d3d_passes_projection(const float *m);    // SetTransform(D3DTS_PROJECTION), the guest's matrix
+void d3d_passes_copy(IDirect3DSurface9 *src, IDirect3DSurface9 *dst);  // before a StretchRect (LB_STEREO_READS)
 bool hud_screen_in_pass(void);                 // drawing a menu into the second screen's image (hud_screen.cpp)
 /* LB_HIDDEN_DRAWS=1/2 (d3d9_bridge.cpp, diagnostic): each draw inside an occlusion query, so the log says per frame
  * and pass class how many draws wrote no samples; 2 also draws each depth- or stencil-tested one again first with
