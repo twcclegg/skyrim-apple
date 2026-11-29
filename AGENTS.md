@@ -30,7 +30,7 @@ Do not propose, research, prototype or keep as a fallback:
 - Other machines as **build, test and measurement hosts**. At play time only the headset computes.
 - Outputs built from this project's own code may ship inside the app. Anything derived from the game's files
   (generated code, shaders, shader or pipeline caches, screenshots) is built locally from the player's own copy
-  and is never committed or distributed; see "What is not included" in [README.md](README.md),
+  and is never committed or distributed; see "Credits and source" in [README.md](README.md),
   [docs/BUILDING.md](docs/BUILDING.md) and [docs/CI.md](docs/CI.md).
 - Input devices: a paired controller, keyboard, mouse or trackpad, hands and eyes. They do no computing for
   the game.
