@@ -23,6 +23,8 @@ compiles shaders: it hands DXVK bytecode it reads from three places, and this to
 
 index     prints counts; --json writes the table: key, stage, length and where the bytes are (source file and
           absolute offset), plus pack and variants for lighting shaders. Hashes, offsets and names only.
+          It is derived from the game's files: keep it out of the repository (a path inside a git work
+          tree is refused).
 verify    reads state caches (twcclegg/dxvk-native format, v8-v11) and reports how many of their shader keys
           the table has, and how many entries have every shader in the table, i.e. could be compiled ahead
           with no bytecode cache. Keys it can't find are listed. DXVK's fixed-function shaders are named by a
@@ -378,6 +380,9 @@ def graphics_state(state, version, normalize=True):
 # --- commands ------------------------------------------------------------------------------------------------
 
 def cmd_index(args):
+    if args.json and inside_git_tree(args.json):
+        print("refusing to write an index of the game's shaders inside a git work tree: %s" % args.json)
+        return 2
     table = build_index(args.game)
     report_sources(table)
     print("%-28s %10s %10s %10s %10s" % ("source", "vs records", "vs unique", "ps records", "ps unique"))
