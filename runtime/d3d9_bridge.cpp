@@ -469,8 +469,9 @@ void d3d_trace(CPU *c, const char *name, int nargs) {
     // packages (tools/shader_index.py reads them) without the bytecode itself in the log.
     const bool ps = strstr(name, "SetPixelShader") && !strstr(name, "Constant");
     const bool vs = strstr(name, "SetVertexShader") && !strstr(name, "Constant");
-    if ((ps || vs) && ARG(1)) {
-        void *h = com_host(ARG(1));
+    // com_host gives null for an id whose object the game already released (the call itself passes that on).
+    void *h = (ps || vs) && ARG(1) ? com_host(ARG(1)) : nullptr;
+    if (h) {
         UINT size = 0;
         HRESULT hr = ps ? ((IDirect3DPixelShader9 *)h)->GetFunction(nullptr, &size)
                         : ((IDirect3DVertexShader9 *)h)->GetFunction(nullptr, &size);
