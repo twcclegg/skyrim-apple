@@ -167,8 +167,9 @@ static void applyLaunchEnvironment(void) {
  * Documents/SkyrimNative/seed/, for example recorded on a Mac in the headset's configuration. Before the renderer
  * starts, their entries that the saves folder's own caches don't have yet are appended to them, so the first
  * launch compiles those pipelines while loading instead of at draw time. Entries are checked against their SHA-1;
- * only files of the same format version are merged; nothing already in the saves folder is changed, except a cut-off
- * last entry (an interrupted write), which is dropped. LB_SEED=0 skips it. */
+ * only files of the same format version are merged; nothing already in the saves folder is changed, except that its
+ * file is cut where DXVK itself would stop reading it (a cut-off last entry from an interrupted write, or a damaged
+ * one). A file over kMaxCacheFileBytes is not read. LB_SEED=0 skips it. */
 namespace {
 struct CacheFormat {
     const char *magic;     // 4 bytes
@@ -177,8 +178,15 @@ struct CacheFormat {
 const CacheFormat kStateCache = {"DXVK", 12};
 const CacheFormat kBytecodeCache = {"DXSO", 8};
 
+/* Each file is read whole and copied a few times, so a very large one (a wrong file with the extension, a damaged
+ * cache) would get the app killed for memory at every launch. Far above real caches: the headset's state cache has
+ * about 3,500 entries of at most 1 KiB. */
+const unsigned long long kMaxCacheFileBytes = 64ull << 20;
+
 /* Entries of a cache file as (key, bytes) in file order; false if the header is wrong or the version is not one
- * this reads. complete is where the last whole entry ends. */
+ * this reads. complete is where the last entry DXVK would read ends: the walk stops where DXVK's own reader stops
+ * (dxvk_state_cache.cpp readCacheEntry; d3d9_shader.cpp StartBytecodeCache), so nothing is appended after an entry
+ * that would make DXVK discard what follows it. */
 bool parseCache(const std::string &file, const CacheFormat &format, uint32_t &version,
                 std::vector<std::pair<std::string, std::string>> &entries, size_t &complete) {
     entries.clear();
@@ -191,6 +199,7 @@ bool parseCache(const std::string &file, const CacheFormat &format, uint32_t &ve
     complete = p;
     while (true) {
         size_t keyAt, codeAt, size;
+        bool known = true;
         if (state) {  // u32 (stage mask | size << 8), SHA-1 of the blob, blob
             if (p + 24 > file.size()) break;
             uint32_t header;
@@ -200,19 +209,24 @@ bool parseCache(const std::string &file, const CacheFormat &format, uint32_t &ve
             codeAt = p + 24;
         } else {      // u32 stage, u32 length, 20-byte key (SHA-1 of the code), code
             if (p + 28 > file.size()) break;
-            uint32_t length;
+            uint32_t stage, length;
+            memcpy(&stage, file.data() + p, 4);
             memcpy(&length, file.data() + p + 4, 4);
             size = length;
+            known = (stage == 0x1 || stage == 0x10) && length != 0;  // VK_SHADER_STAGE_VERTEX_BIT, _FRAGMENT_BIT
             keyAt = p + 8;
             codeAt = p + 28;
         }
-        if (size > (1u << 20) || codeAt + size > file.size()) break;  // DXVK's own cap: a damaged length stops here
+        // DXVK's own limits (state entry 1024 bytes, bytecode 1 MiB): a damaged length stops here
+        if (!known || size > (state ? 1024u : 1u << 20) || codeAt + size > file.size()) break;
         unsigned char digest[CC_SHA1_DIGEST_LENGTH];
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"  // DXVK's own entry checksum, not a security use
         CC_SHA1(file.data() + codeAt, (CC_LONG)size, digest);
 #pragma clang diagnostic pop
-        if (memcmp(digest, file.data() + keyAt, CC_SHA1_DIGEST_LENGTH) == 0)
+        const bool intact = memcmp(digest, file.data() + keyAt, CC_SHA1_DIGEST_LENGTH) == 0;
+        if (!intact && !state) break;  // the bytecode reader stops at it; the state reader skips it and goes on
+        if (intact)
             entries.emplace_back(std::string(file.data() + keyAt, CC_SHA1_DIGEST_LENGTH),
                                  std::string(file.data() + p, codeAt + size - p));
         p = codeAt + size;
@@ -222,6 +236,16 @@ bool parseCache(const std::string &file, const CacheFormat &format, uint32_t &ve
 }
 
 void mergeSeed(NSString *seedPath, NSString *savePath, const CacheFormat &format) {
+    for (NSString *path in @[seedPath, savePath]) {
+        NSDictionary<NSFileAttributeKey, id> *attributes =
+            [[NSFileManager defaultManager] attributesOfItemAtPath:path.stringByResolvingSymlinksInPath error:nil];
+        if (attributes && attributes.fileSize > kMaxCacheFileBytes) {
+            fprintf(stderr, "native: seed: %s is %llu MiB, over the %llu MiB limit; %s not merged\n",
+                    path.lastPathComponent.UTF8String, attributes.fileSize >> 20, kMaxCacheFileBytes >> 20,
+                    seedPath.lastPathComponent.UTF8String);
+            return;
+        }
+    }
     NSData *seedData = [NSData dataWithContentsOfFile:seedPath];
     std::string seed(seedData ? (const char *)seedData.bytes : "", seedData ? seedData.length : 0);
     uint32_t seedVersion = 0;
@@ -263,7 +287,7 @@ void mergeSeed(NSString *seedPath, NSString *savePath, const CacheFormat &format
     const bool dropped = !save.empty() && saveEnd < save.size();
     fprintf(stderr, "native: seed: %zu of %zu entries from %s added to %s (now %zu)%s\n", added, seedEntries.size(),
             seedPath.lastPathComponent.UTF8String, savePath.lastPathComponent.UTF8String, saveEntries.size() + added,
-            dropped ? "; a cut-off last entry was dropped" : "");
+            dropped ? "; what followed the last entry DXVK would read was dropped" : "");
 }
 } // namespace
 
