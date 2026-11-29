@@ -234,11 +234,13 @@ static const char *gpu_vendor_choice() {
     return v;
 }
 
+static void scene_depth_skip_apply(void);  // LB_SKIP_SCENE_DEPTH, below
 void B_IDirect3D9_GetAdapterIdentifier(CPU *c) {
     auto *d3d = (IDirect3D9 *)com_host(ARG(0));
     if (g_d3d_trace) d3d_trace(c, "IDirect3D9::GetAdapterIdentifier", 3);
     auto *id = (D3DADAPTER_IDENTIFIER9 *)GPTR(ARG(3));
     HRESULT hr = d3d->GetAdapterIdentifier(ARG(1), ARG(2), id);
+    scene_depth_skip_apply();  // LB_SKIP_SCENE_DEPTH, below: before the renderer's init reads the flag it sets
     const char *v = gpu_vendor_choice();
     if (SUCCEEDED(hr) && id && strcmp(v, "keep")) {
         uint32_t ven = 0x8086, dev = 0x5912;                     // Intel HD 630
@@ -379,6 +381,7 @@ void B_IDirect3D9_GetAdapterDisplayMode(CPU *c) {
 static void fp_init(IDirect3DDevice9 *d);  // first-person depth, below
 static void passes_init(IDirect3DDevice9 *d);  // LB_PASSES, below
 static void d3d_passes_reset(IDirect3DDevice9 *d);
+static void scene_depth_release(void);  // LB_SKIP_SCENE_DEPTH, below
 
 void B_IDirect3D9_CreateDevice(CPU *c) {
     auto *d3d = (IDirect3D9 *)com_host(ARG(0));
@@ -426,11 +429,14 @@ void B_IDirect3DDevice9_CreateAdditionalSwapChain(CPU *c) {
     RET(hr, 3);
 }
 
+static void hud_layer_release(void);  // LB_HUD_LAYER, below
 void B_IDirect3DDevice9_Reset(CPU *c) {
     auto *d = (IDirect3DDevice9 *)com_host(ARG(0));
     D3DPRESENT_PARAMETERS pp;
     pp_from_guest(ARG(1), &pp);
     { extern void hud_screen_reset(void); hud_screen_reset(); }
+    hud_layer_release();  // default-pool surfaces and the held back buffer: Reset refuses while they live
+    scene_depth_release();  // LB_SKIP_SCENE_DEPTH's own copy is a default-pool texture; made again at the next copy
     rt_host_affinity_begin();
     HRESULT hr = d->Reset(&pp);
     rt_host_affinity_end();
@@ -459,6 +465,26 @@ void d3d_trace(CPU *c, const char *name, int nargs) {
     if (strstr(name, "SetTransform") && ARG(2))
         for (uint32_t i = 0; i < 16; i++)
             fprintf(stderr, "%s%g", i % 4 ? " " : " | ", *(float *)GPTR(ARG(2) + 4 * i));
+    // Which shader: FNV-1a 64 of its bytecode and the length in bytes, so it can be found in the game's shader
+    // packages (tools/shader_index.py reads them) without the bytecode itself in the log.
+    const bool ps = strstr(name, "SetPixelShader") && !strstr(name, "Constant");
+    const bool vs = strstr(name, "SetVertexShader") && !strstr(name, "Constant");
+    // com_host gives null for an id whose object the game already released (the call itself passes that on).
+    void *h = (ps || vs) && ARG(1) ? com_host(ARG(1)) : nullptr;
+    if (h) {
+        UINT size = 0;
+        HRESULT hr = ps ? ((IDirect3DPixelShader9 *)h)->GetFunction(nullptr, &size)
+                        : ((IDirect3DVertexShader9 *)h)->GetFunction(nullptr, &size);
+        std::vector<uint8_t> code(size);
+        if (SUCCEEDED(hr) && size)
+            hr = ps ? ((IDirect3DPixelShader9 *)h)->GetFunction(code.data(), &size)
+                    : ((IDirect3DVertexShader9 *)h)->GetFunction(code.data(), &size);
+        if (SUCCEEDED(hr) && size) {
+            uint64_t f = 0xcbf29ce484222325ull;
+            for (uint8_t b : code) { f ^= b; f *= 0x100000001b3ull; }
+            fprintf(stderr, " fnv %016llx len %u", (unsigned long long)f, size);
+        }
+    }
     fprintf(stderr, "\n");
 }
 
@@ -475,10 +501,220 @@ static IDirect3DSurface9 *g_main_ds;   // the main pass's depth-stencil this fra
 static IDirect3DDevice9 *g_pass_device;
 static bool g_depth_copied;
 extern "C" long dxvk_copy_depth_to_float(void *device, void *depthStencil, void *floatTarget);
+// LB_SKIP_SCENE_DEPTH (below): the switch (-1 not read yet), and the depth-stencil bound at this frame's first main-pass
+// draw (identity only, never dereferenced; forgotten at Present).
+static int g_skip_scene_depth = -1;
+static void *g_resz_main_ds;
+static bool skip_scene_depth(void);  // reads the switch on first use
+static void scene_depth_main_draw(void);
 extern "C" void dxvk_stereo_set_view_ui_offsets(const float view0[4], const float view1[4]);
 /* Live stereo: the interface (pass class ui: menus, HUD) at LB_STEREO_HUD_DEPTH metres (default 2) instead of at
  * infinity. g_ui_k is each view's clip offset for a point at that depth, set each frame by stereo_after_present. */
 static float g_ui_k[2][2];  // [view][x, y]
+
+/* LB_HUD_LAYER=1 (immersive): the interface is drawn on its own. Its draws (the ui pass class: into the back buffer
+ * after the final image) go to a transparent RGBA target of the back buffer's size instead, and that target goes to
+ * the compositor beside the frame (dxvk_present_tap_set_hud), which shows it as a flat layer ahead of the frame's
+ * camera. Then the depth mesh never moves it: before, panning tore the reticle in two (each pixel was placed at the
+ * depth of the scene behind it). Stereo HUD offsets are off for draws into it (the layer is drawn once, as a plane).
+ *  - Only while the immersive layer has the present tap to itself (skyrim_hud_layer_exclusive, from
+ *    ipad/immersive_bridge.mm), decided at each frame's first ui draw. Otherwise the window shows the game, and the
+ *    interface stays in the picture as before.
+ *  - The game's depth-stencil stays bound: menu and loading-screen models are depth-tested, and the interface may
+ *    mask with stencil. It already served draws into the back buffer, so it fits a target of that size; one that
+ *    does not (multisampled, or smaller) is swapped for the target's own D24S8 while the target is bound.
+ *  - Alpha is coverage. The game blends colour onto the target as it would onto the back buffer, but alpha gets its
+ *    own blend (SEPARATEALPHABLENDENABLE): ONE, INVSRCALPHA, or ZERO, ONE when the colour blend is additive
+ *    (DESTBLEND ONE). So the target holds the interface's gamma-space colour premultiplied by coverage, and its
+ *    coverage in alpha (overlapping layers included), which the compositor puts over the scene. The game's own
+ *    separate-alpha states come back at its next draw outside the ui pass, and before Present.
+ *  - The target has one layer under multiview (dxvk_stereo_create_mono), so the pass stays mono, as it was into the
+ *    back buffer.
+ *  - The target is cleared once per frame over its whole area, whatever the game's viewport and scissor rect.
+ *    SetRenderTarget resets both, so the game's are put back after each switch, and again when the back buffer is
+ *    put back before Present.
+ *  - The pass tracking (d3d_passes_target, d3d_fp_target) sees the target as the back buffer. */
+static int g_hud_layer = -1;
+static std::atomic<bool> g_hud_exclusive{false};
+static IDirect3DSurface9 *g_hud_rt, *g_hud_ds;              // the target; its own depth-stencil, made only if needed
+static IDirect3DSurface9 *g_hud_saved_rt, *g_hud_saved_ds;  // to put back: the back buffer; a game DS swapped out
+static uint32_t g_hud_failed_w, g_hud_failed_h;             // a size the target could not be made at (not retried)
+static bool g_hud_used, g_hud_ds_cleared;
+static const D3DRENDERSTATETYPE k_hud_blend_states[4] = {D3DRS_SEPARATEALPHABLENDENABLE, D3DRS_SRCBLENDALPHA,
+                                                         D3DRS_DESTBLENDALPHA, D3DRS_BLENDOPALPHA};
+static DWORD g_hud_blend_game[4], g_hud_blend_set[4];  // the game's values; the ones forced last
+static bool g_hud_blend_on;
+extern "C" void dxvk_present_tap_set_hud(void *surface);
+extern "C" void dxvk_stereo_create_mono(int on);
+/* 1 while the immersive layer has the present tap to itself, 0 otherwise (ipad/immersive_bridge.mm). Any thread. */
+extern "C" void skyrim_hud_layer_exclusive(int on) { g_hud_exclusive.store(on != 0, std::memory_order_release); }
+static bool hud_layer_on(void) {
+#if !defined(__APPLE__)
+    return false;  // the present tap is Apple-only
+#endif
+    if (g_hud_layer < 0) {
+        const char *e = getenv("LB_HUD_LAYER");
+        g_hud_layer = e && !strcmp(e, "1");
+        if (g_hud_layer) LOG("hud layer: the interface is drawn on its own while the immersive layer runs");
+    }
+    return g_hud_layer == 1;
+}
+static void hud_target_release(void) {
+    if (g_hud_rt) { g_hud_rt->Release(); g_hud_rt = nullptr; }
+    if (g_hud_ds) { g_hud_ds->Release(); g_hud_ds = nullptr; }
+}
+/* Before Reset (default-pool surfaces: Reset refuses while they live): the targets and anything held for the frame.
+ * Reset puts every device state back, so nothing is restored. */
+static void hud_layer_release(void) {
+    hud_target_release();
+    if (g_hud_saved_rt) { g_hud_saved_rt->Release(); g_hud_saved_rt = nullptr; }
+    if (g_hud_saved_ds) { g_hud_saved_ds->Release(); g_hud_saved_ds = nullptr; }
+    g_hud_used = g_hud_blend_on = false;
+    g_hud_failed_w = g_hud_failed_h = 0;
+}
+static IDirect3DSurface9 *hud_create(IDirect3DDevice9 *d, bool depth) {
+    IDirect3DSurface9 *s = nullptr;
+#if defined(__APPLE__)
+    dxvk_stereo_create_mono(1);
+#endif
+    const HRESULT hr =
+        depth ? d->CreateDepthStencilSurface(g_bb_w, g_bb_h, D3DFMT_D24S8, D3DMULTISAMPLE_NONE, 0, FALSE, &s, nullptr)
+              : d->CreateRenderTarget(g_bb_w, g_bb_h, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &s, nullptr);
+#if defined(__APPLE__)
+    dxvk_stereo_create_mono(0);
+#endif
+    return SUCCEEDED(hr) ? s : nullptr;
+}
+/* Clear the bound target over its whole area: Clear is limited to the viewport and, when enabled, the scissor rect. */
+static void hud_clear(IDirect3DDevice9 *d, DWORD flags) {
+    D3DVIEWPORT9 vp;
+    RECT sc;
+    d->GetViewport(&vp);
+    d->GetScissorRect(&sc);
+    const D3DVIEWPORT9 full = {0, 0, g_bb_w, g_bb_h, 0.0f, 1.0f};
+    const RECT all = {0, 0, (LONG)g_bb_w, (LONG)g_bb_h};
+    d->SetViewport(&full);
+    d->SetScissorRect(&all);
+    d->Clear(0, nullptr, flags, 0x00000000, 1.0f, 0);
+    d->SetViewport(&vp);
+    d->SetScissorRect(&sc);
+}
+/* Alpha as coverage for the draw about to go into the target. A state that no longer holds the value forced last
+ * was set by the game since, so that is the game's value to put back. (A game that sets exactly the forced value
+ * meanwhile gets its earlier one back; the bridge does not hook SetRenderState.) */
+static void hud_blend_force(IDirect3DDevice9 *d) {
+    DWORD dst = D3DBLEND_ZERO;
+    d->GetRenderState(D3DRS_DESTBLEND, &dst);
+    const bool add = dst == D3DBLEND_ONE;  // additive: colour added, the scene behind not covered
+    const DWORD want[4] = {TRUE, (DWORD)(add ? D3DBLEND_ZERO : D3DBLEND_ONE),
+                           (DWORD)(add ? D3DBLEND_ONE : D3DBLEND_INVSRCALPHA), D3DBLENDOP_ADD};
+    for (int i = 0; i < 4; i++) {
+        DWORD now = 0;
+        d->GetRenderState(k_hud_blend_states[i], &now);
+        if (!g_hud_blend_on || now != g_hud_blend_set[i]) g_hud_blend_game[i] = now;
+        if (now != want[i]) d->SetRenderState(k_hud_blend_states[i], want[i]);
+        g_hud_blend_set[i] = want[i];
+    }
+    g_hud_blend_on = true;
+}
+static void hud_blend_restore(IDirect3DDevice9 *d) {
+    if (!g_hud_blend_on || !d) return;
+    for (int i = 0; i < 4; i++) {
+        DWORD now = 0;
+        d->GetRenderState(k_hud_blend_states[i], &now);
+        if (now == g_hud_blend_set[i] && now != g_hud_blend_game[i])
+            d->SetRenderState(k_hud_blend_states[i], g_hud_blend_game[i]);
+    }
+    g_hud_blend_on = false;
+}
+/* With the target bound: keep the game's depth-stencil if it fits, else use the target's own. */
+static void hud_layer_depth(IDirect3DDevice9 *d) {
+    IDirect3DSurface9 *ds = nullptr;
+    d->GetDepthStencilSurface(&ds);
+    if (ds) ds->Release();
+    if (!ds || ds == g_hud_ds) return;
+    D3DSURFACE_DESC desc;
+    if (SUCCEEDED(ds->GetDesc(&desc)) && desc.MultiSampleType == D3DMULTISAMPLE_NONE && desc.Width >= g_bb_w &&
+        desc.Height >= g_bb_h)
+        return;
+    if (!g_hud_ds && !(g_hud_ds = hud_create(d, true))) return;
+    if (g_hud_saved_ds) g_hud_saved_ds->Release();
+    g_hud_saved_ds = ds;
+    ds->AddRef();
+    d->SetDepthStencilSurface(g_hud_ds);
+    if (!g_hud_ds_cleared) {
+        hud_clear(d, D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL);
+        g_hud_ds_cleared = true;
+    }
+}
+/* At a ui draw: make sure it lands in the target (cleared once per frame), with alpha as coverage. */
+static void hud_layer_draw(IDirect3DDevice9 *d) {
+    if (!d || !g_bb_w || !g_bb_h) return;
+    if (!g_hud_used && !g_hud_exclusive.load(std::memory_order_acquire)) return;
+    if (g_hud_rt && !g_hud_used) {
+        D3DSURFACE_DESC desc;
+        if (FAILED(g_hud_rt->GetDesc(&desc)) || desc.Width != g_bb_w || desc.Height != g_bb_h) hud_target_release();
+    }
+    if (!g_hud_rt) {
+        if (g_hud_failed_w == g_bb_w && g_hud_failed_h == g_bb_h) return;
+        if (!(g_hud_rt = hud_create(d, false))) {
+            g_hud_failed_w = g_bb_w;
+            g_hud_failed_h = g_bb_h;
+            LOG("hud layer: could not create a %ux%u target; the interface stays in the picture", g_bb_w, g_bb_h);
+            return;
+        }
+    }
+    IDirect3DSurface9 *rt = nullptr;
+    d->GetRenderTarget(0, &rt);
+    if (rt) rt->Release();
+    if (rt != g_hud_rt) {
+        if (!g_hud_used) {
+            // First ui draw of the frame: remember what to put back.
+            g_hud_saved_rt = rt;
+            if (g_hud_saved_rt) g_hud_saved_rt->AddRef();
+        }
+        D3DVIEWPORT9 vp;
+        RECT sc;
+        d->GetViewport(&vp);
+        d->GetScissorRect(&sc);
+        d->SetRenderTarget(0, g_hud_rt);
+        if (!g_hud_used) {
+            hud_clear(d, D3DCLEAR_TARGET);
+            g_hud_used = true;
+            g_hud_ds_cleared = false;
+        }
+        d->SetViewport(&vp);
+        d->SetScissorRect(&sc);
+    }
+    hud_layer_depth(d);
+    hud_blend_force(d);
+}
+/* Before Present: name the target for the tap and put the game's targets and states back. */
+static void hud_layer_present(IDirect3DDevice9 *d) {
+#if defined(__APPLE__)
+    dxvk_present_tap_set_hud(g_hud_used ? g_hud_rt : nullptr);
+#endif
+    if (!g_hud_used) return;
+    hud_blend_restore(d);
+    IDirect3DSurface9 *rt = nullptr, *ds = nullptr;
+    d->GetRenderTarget(0, &rt);
+    if (rt) rt->Release();
+    d->GetDepthStencilSurface(&ds);
+    if (ds) ds->Release();
+    if (rt == g_hud_rt && g_hud_saved_rt) {
+        D3DVIEWPORT9 vp;
+        RECT sc;
+        d->GetViewport(&vp);
+        d->GetScissorRect(&sc);
+        d->SetRenderTarget(0, g_hud_saved_rt);
+        d->SetViewport(&vp);
+        d->SetScissorRect(&sc);
+    }
+    if (g_hud_ds && ds == g_hud_ds) d->SetDepthStencilSurface(g_hud_saved_ds);
+    if (g_hud_saved_rt) { g_hud_saved_rt->Release(); g_hud_saved_rt = nullptr; }
+    if (g_hud_saved_ds) { g_hud_saved_ds->Release(); g_hud_saved_ds = nullptr; }
+    g_hud_used = false;
+}
 static bool g_ui_shift_on;
 static bool g_ui_overlay_on;              // the interface's offset on perspective vertices too (stereo_ui_overlay)
 static void stereo_ui_overlay(bool on);  // below
@@ -563,7 +799,8 @@ static void bisect_present(void) {
 //   fpdbg <frame> runs=<n> mask=<draws> prepass=<draws> colour=<draws> other=<draws> depth=<draws>
 //         draws=#<first>-#<last> near=<first-person near plane> [UNEXPECTED]
 // Off, it costs one branch per draw call, target change and Clear. g_d3d_passes turns the hooks on: also without
-// LB_PASSES when the first-person flag is wanted (LB_FP=1, LB_FP_SKIP, or LB_STEREO_EYE_UNITS set), then with no logs.
+// LB_PASSES when the first-person flag is wanted (LB_FP=1, LB_FP_SKIP, LB_STEREO_EYE_UNITS set, LB_SKIP_CLASS or
+// LB_DEPTH_COPY), then with no pass lines, and with LB_PASS_STATS (its own lines only).
 int g_d3d_passes;
 static int g_passes_log;  // LB_PASSES: 0 no lines, 1 pass lines, 2 also passdbg and fpdbg lines
 enum PassClass {
@@ -631,6 +868,8 @@ static bool stereo_skip_fp(void);         // stereo captures: a frame drawn with
 static void stereo_late_eyes(void);       // eye views, LB_EYE_LATE: the eyes turned toward the head, below
 
 // The kind of the first-person draw being made, from the target bound (FP_NONE outside first-person draws).
+// With LB_SKIP_SCENE_DEPTH=1 the sun-shadow mask is drawn at the back buffer's size (A8R8G8B8), so the hands' draws into
+// it come out as FP_OTHER, not FP_MASK: LB_FP_SKIP=mask then matches nothing, and late or colour also skip them.
 static int fp_kind(void) {
     const PassFrame &f = g_pass_frame;
     if (!f.fp) return FP_NONE;
@@ -792,6 +1031,184 @@ static void passdbg_flush(void) {
     g_pass_run = {-1, 0, 0, {}};
 }
 
+// LB_PASS_STATS=shadow,fx (class names; any of k_pass_names) says what the draws of those classes are, to count the
+// work that grows with the scene (shadow casters, effects). Diagnostic only: every draw of those classes reads back
+// state from the device. It turns the pass hooks on, with the same side effects as LB_PASSES=1 (first-person
+// detection, which stereo builds use for the first-person draws). Two kinds of lines:
+//   passvp <frame> <class> groups=<n> runs=<n> [<w>x<h>/<fmt> vp=<x>,<y>,<w>,<h> <draws>/<prims>]...
+//     once per frame and class: each render target 0 and viewport the class drew into (in order of first use), and
+//     runs, the number of runs of consecutive draws into one of them (1 when the class never moved)
+//   passkind <first>-<last> <class> vs=<hash> ps=<hash> decl=<usages> stride=<n|up<n>> at=<0|1> blend=<0|src.dst>
+//            tex0=<0|1> draws=<n> prims=<n> frames=<n>
+//     the draws of frames <first> to <last> grouped by what they draw with, written at each frame of
+//     LB_PASS_STATS_AT=F[,F...] (frames as in the "pass" line), or every 300 frames without it, then reset.
+//     vs/ps hash the shader bytecode (stable across runs for the game's own shaders; for fp, ps is the bridge's
+//     rewrite of LB_FP_DEPTH_SCALE, whose bytecode holds the near planes); decl lists the vertex declaration's
+//     usages in order (P position, R pre-transformed position (POSITIONT), W blend weights, I blend indices,
+//     N normal, S point size, T texcoord, G tangent, B binormal, C colour, F fog, E tessellation factor, D depth,
+//     X sample; | where the stream changes), so skinned meshes (W, I) are told from static ones; stride is stream
+//     0's, up<n> for the draws that pass their vertices directly (DrawPrimitiveUP, DrawIndexedPrimitiveUP); at is
+//     alpha test, blend the blend factors when blending is on.
+static uint32_t g_pass_stats_mask;
+static std::vector<int> g_pass_stats_at;
+static int g_pass_stats_from = -1;
+struct PassVp { void *rt; uint32_t w, h, fmt; D3DVIEWPORT9 vp; int draws; uint32_t prims; };
+struct PassStatFrame { std::vector<PassVp> vps; int runs = 0, last = -1; };
+static PassStatFrame g_pass_stat_frame[PASS_COUNT];
+struct PassKind { int draws = 0; uint64_t prims = 0; int frames = 0, last_frame = -1; };
+static std::map<std::string, PassKind> g_pass_kinds[PASS_COUNT];
+
+static uint32_t pass_stats_hash(const void *p, size_t n) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < n; i++) h = (h ^ ((const uint8_t *)p)[i]) * 16777619u;
+    return h;
+}
+// Shader hashes and declaration strings, cached by object. Each cached object is held (AddRef), so its address is
+// not reused by a new shader or declaration while it keys the cache (the bridge releases and re-makes its own
+// first-person shaders, and the game may do the same). Emptied at each new device and past 4096 objects. While it
+// holds one, the game's last Release of that object returns 1, not 0, as with the first-person depth cache.
+static std::unordered_map<IUnknown *, uint32_t> g_pass_stats_shaders;
+static std::unordered_map<IUnknown *, std::string> g_pass_stats_decls;
+static void pass_stats_forget(void) {
+    for (auto &e : g_pass_stats_shaders) e.first->Release();
+    for (auto &e : g_pass_stats_decls) e.first->Release();
+    g_pass_stats_shaders.clear();
+    g_pass_stats_decls.clear();
+}
+static void pass_stats_room(void) {
+    if (g_pass_stats_shaders.size() + g_pass_stats_decls.size() >= 4096) pass_stats_forget();
+}
+template <class S> static uint32_t pass_stats_shader(S *s) {
+    if (!s) return 0;
+    auto it = g_pass_stats_shaders.find(s);
+    if (it != g_pass_stats_shaders.end()) return it->second;
+    UINT n = 0;
+    uint32_t h = 1;
+    if (SUCCEEDED(s->GetFunction(nullptr, &n)) && n) {
+        std::vector<uint8_t> code(n);
+        if (SUCCEEDED(s->GetFunction(code.data(), &n))) h = pass_stats_hash(code.data(), n);
+    }
+    pass_stats_room();
+    s->AddRef();
+    return g_pass_stats_shaders[s] = h;
+}
+static const char *pass_stats_decl(IDirect3DVertexDeclaration9 *d) {
+    if (!d) return "-";
+    auto it = g_pass_stats_decls.find(d);
+    if (it != g_pass_stats_decls.end()) return it->second.c_str();
+    D3DVERTEXELEMENT9 e[MAXD3DDECLLENGTH + 1];
+    UINT n = MAXD3DDECLLENGTH + 1;
+    std::string s;
+    if (SUCCEEDED(d->GetDeclaration(e, &n))) {
+        int stream = 0;
+        for (UINT i = 0; i < n && e[i].Stream != 0xFF; i++) {
+            static const char k[] = "PWINSTGBERCFDX";  // by D3DDECLUSAGE
+            if (e[i].Stream != stream) s += '|';
+            stream = e[i].Stream;
+            s += e[i].Usage < sizeof k - 1 ? k[e[i].Usage] : '?';
+        }
+    }
+    pass_stats_room();
+    d->AddRef();
+    return (g_pass_stats_decls[d] = s.empty() ? "?" : s).c_str();
+}
+
+static void pass_stats_draw(int k, uint32_t prims, int up_stride) {
+    IDirect3DDevice9 *d = g_pass_device;
+    if (!d) return;
+    const PassTarget &t = g_pass_target;
+    D3DVIEWPORT9 vp = {};
+    d->GetViewport(&vp);
+    PassStatFrame &f = g_pass_stat_frame[k];
+    int g = -1;
+    for (size_t i = 0; i < f.vps.size(); i++) {
+        const PassVp &v = f.vps[i];
+        if (v.rt == t.rt && v.vp.X == vp.X && v.vp.Y == vp.Y && v.vp.Width == vp.Width && v.vp.Height == vp.Height) {
+            g = (int)i;
+            break;
+        }
+    }
+    if (g < 0) {
+        f.vps.push_back({t.rt, t.w, t.h, t.fmt, vp, 0, 0});
+        g = (int)f.vps.size() - 1;
+    }
+    if (g != f.last) f.runs++;
+    f.last = g;
+    f.vps[g].draws++;
+    f.vps[g].prims += prims;
+
+    IDirect3DVertexShader9 *vs = nullptr;
+    IDirect3DPixelShader9 *ps = nullptr;
+    IDirect3DVertexDeclaration9 *decl = nullptr;
+    IDirect3DVertexBuffer9 *vb = nullptr;
+    IDirect3DBaseTexture9 *tex = nullptr;
+    UINT off = 0, stride = 0;
+    DWORD at = 0, ab = 0, src = 0, dst = 0;
+    d->GetVertexShader(&vs);
+    d->GetPixelShader(&ps);
+    d->GetVertexDeclaration(&decl);
+    d->GetStreamSource(0, &vb, &off, &stride);
+    d->GetTexture(0, &tex);
+    d->GetRenderState(D3DRS_ALPHATESTENABLE, &at);
+    d->GetRenderState(D3DRS_ALPHABLENDENABLE, &ab);
+    if (ab) {
+        d->GetRenderState(D3DRS_SRCBLEND, &src);
+        d->GetRenderState(D3DRS_DESTBLEND, &dst);
+    }
+    char blend[24] = "0", strides[16], key[200];
+    if (ab) snprintf(blend, sizeof blend, "%u.%u", (unsigned)src, (unsigned)dst);
+    // a draw that passes its vertices directly doesn't use stream 0: its stride is its own argument
+    if (up_stride >= 0) snprintf(strides, sizeof strides, "up%d", up_stride);
+    else snprintf(strides, sizeof strides, "%u", vb ? stride : 0);
+    // in this order: a cache emptied by a later lookup would leave the declaration string dangling
+    const uint32_t vs_hash = pass_stats_shader(vs), ps_hash = pass_stats_shader(ps);
+    const char *decl_str = pass_stats_decl(decl);
+    snprintf(key, sizeof key, "vs=%08x ps=%08x decl=%s stride=%s at=%d blend=%s tex0=%d", vs_hash, ps_hash, decl_str,
+             strides, at ? 1 : 0, blend, tex ? 1 : 0);
+    if (vs) vs->Release();
+    if (ps) ps->Release();
+    if (decl) decl->Release();
+    if (vb) vb->Release();
+    if (tex) tex->Release();
+    PassKind &p = g_pass_kinds[k][key];
+    const int frame = platform_frame_count();
+    p.draws++;
+    p.prims += prims;
+    if (p.last_frame != frame) { p.frames++; p.last_frame = frame; }
+}
+
+static void pass_stats_present(int frame) {
+    if (g_pass_stats_from < 0) g_pass_stats_from = frame;
+    for (int k = 0; k < PASS_COUNT; k++) {
+        if (!(g_pass_stats_mask & (1u << k))) continue;
+        PassStatFrame &f = g_pass_stat_frame[k];
+        std::string line;
+        char buf[128];
+        for (const PassVp &v : f.vps) {
+            snprintf(buf, sizeof buf, " %ux%u/%u vp=%u,%u,%u,%u %d/%u", v.w, v.h, v.fmt, (unsigned)v.vp.X,
+                     (unsigned)v.vp.Y, (unsigned)v.vp.Width, (unsigned)v.vp.Height, v.draws, v.prims);
+            line += buf;
+        }
+        LOG("passvp %d %s groups=%zu runs=%d%s", frame, k_pass_names[k], f.vps.size(), f.runs, line.c_str());
+        f = PassStatFrame();
+    }
+    const bool dump = g_pass_stats_at.empty() ? frame % 300 == 0
+                    : std::find(g_pass_stats_at.begin(), g_pass_stats_at.end(), frame) != g_pass_stats_at.end();
+    if (!dump) return;
+    for (int k = 0; k < PASS_COUNT; k++) {
+        if (!(g_pass_stats_mask & (1u << k))) continue;
+        std::vector<std::pair<std::string, PassKind>> rows(g_pass_kinds[k].begin(), g_pass_kinds[k].end());
+        // stable: rows with equal primitives keep the map's order, so dumps compare line for line
+        std::stable_sort(rows.begin(), rows.end(),
+                         [](const auto &a, const auto &b) { return a.second.prims > b.second.prims; });
+        for (const auto &r : rows)
+            LOG("passkind %d-%d %s %s draws=%d prims=%llu frames=%d", g_pass_stats_from, frame, k_pass_names[k],
+                r.first.c_str(), r.second.draws, (unsigned long long)r.second.prims, r.second.frames);
+        g_pass_kinds[k].clear();
+    }
+    g_pass_stats_from = frame + 1;
+}
+
 // LB_PASSES_GPU=1 (with LB_PASSES) adds GPU milliseconds per class from Direct3D 9 timestamp queries, which DXVK
 // turns into vkCmdWriteTimestamp (MoltenVK: Metal counter sample buffers). A timestamp ("mark") is issued at the
 // first change of target or draw of a frame, at each change of render target 0 or depth-stencil, at each change of
@@ -943,15 +1360,21 @@ static void overlay_log(void) {
         f.overlay_near, f.overlay_world, g_fp_near);
 }
 
-void d3d_passes_draw(uint32_t prims) {
+void d3d_passes_draw(uint32_t prims, int up_stride) {
     {
         const PassTarget &t = g_pass_target;
         if (!t.bb && (uint64_t)t.w * t.h > (uint64_t)g_pass_biggest_now.w * g_pass_biggest_now.h) g_pass_biggest_now = t;
     }
     int k = pass_class(prims);
     g_last_class = k;
-    if ((g_ui_k[0][0] != 0 || g_ui_k[1][0] != 0 || g_ui_k[0][1] != 0 || g_ui_k[1][1] != 0) && (k == PASS_UI) != g_ui_shift_on) {
-        g_ui_shift_on = k == PASS_UI;
+    if (k == PASS_UI && hud_layer_on()) hud_layer_draw(g_pass_device);
+    else if (g_hud_blend_on) hud_blend_restore(g_pass_device);
+    // The stereo interface offsets, except for draws that went to the LB_HUD_LAYER target (the compositor places
+    // that as a plane). With the switch set but the interface still in the picture (the window, or no target), they
+    // apply as without it.
+    const bool ui_shift = k == PASS_UI && !g_hud_used;
+    if ((g_ui_k[0][0] != 0 || g_ui_k[1][0] != 0 || g_ui_k[0][1] != 0 || g_ui_k[1][1] != 0) && ui_shift != g_ui_shift_on) {
+        g_ui_shift_on = ui_shift;
         const float on0[4] = {g_ui_shift_on ? g_ui_k[0][0] : 0.0f, g_ui_shift_on ? g_ui_k[0][1] : 0.0f, 0, 0},
                     on1[4] = {g_ui_shift_on ? g_ui_k[1][0] : 0.0f, g_ui_shift_on ? g_ui_k[1][1] : 0.0f, 0, 0};
         dxvk_stereo_set_view_ui_offsets(on0, on1);
@@ -961,8 +1384,10 @@ void d3d_passes_draw(uint32_t prims) {
     if (overlay != g_ui_overlay_on) stereo_ui_overlay(overlay);
     if (overlay) g_pass_frame.overlay_draws++;
     if (k == PASS_MAIN && g_depth_copy == 1 && !g_main_ds && g_pass_device) g_pass_device->GetDepthStencilSurface(&g_main_ds);
+    if (k == PASS_MAIN && g_skip_scene_depth == 1 && !g_resz_main_ds) scene_depth_main_draw();
     if (k == PASS_MAIN) stereo_late_eyes();
     if (g_passes_gpu) gpu_draw(k);
+    if (g_pass_stats_mask & (1u << k)) pass_stats_draw(k, prims, up_stride);
     PassFrame &f = g_pass_frame;
     f.cls[k].draws++;
     f.cls[k].prims += prims;
@@ -991,17 +1416,18 @@ void d3d_passes_target(IDirect3DDevice9 *d) {
     d->GetRenderTarget(0, &rt);
     d->GetDepthStencilSurface(&ds);
     d->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb);
-    if (rt) rt->GetDesc(&desc);
-    if ((void *)rt != g_pass_target.rt) g_pass_frame.rt_changes++;
+    IDirect3DSurface9 *seen = rt && rt == g_hud_rt && bb ? bb : rt;  // LB_HUD_LAYER: its target is the back buffer
+    if (seen) seen->GetDesc(&desc);
+    if ((void *)seen != g_pass_target.rt) g_pass_frame.rt_changes++;
     // Each time the back buffer is bound again its first quad is the final image (post), not the interface: the
     // game also draws a quad into the back buffer earlier in the frame, as a scratch target (Riverwood, frame 2700
     // traced with LB_PASSES=2: a 1-draw run long before the final image and the HUD).
-    if ((void *)rt != g_pass_target.rt && rt && rt == bb) g_pass_frame.seen_bb = false;
-    if (g_passes_gpu && ((void *)rt != g_pass_target.rt || (ds != nullptr) != g_pass_target.ds)) gpu_target();
-    g_pass_target = {rt, desc.Width, desc.Height, (uint32_t)desc.Format, ds != nullptr, rt && rt == bb};
+    if ((void *)seen != g_pass_target.rt && seen && seen == bb) g_pass_frame.seen_bb = false;
+    if (g_passes_gpu && ((void *)seen != g_pass_target.rt || (ds != nullptr) != g_pass_target.ds)) gpu_target();
+    g_pass_target = {seen, desc.Width, desc.Height, (uint32_t)desc.Format, ds != nullptr, seen && seen == bb};
     const PassTarget &t = g_pass_target;
     // the late first-person pass goes on into other back-buffer-sized targets, and ends at any other
-    if (g_pass_frame.fp_late && (!rt || t.bb || t.w != g_bb_w || t.h != g_bb_h)) g_pass_frame.fp_late = false;
+    if (g_pass_frame.fp_late && (!seen || t.bb || t.w != g_bb_w || t.h != g_bb_h)) g_pass_frame.fp_late = false;
     fp_update();
     if (rt) rt->Release();
     if (ds) ds->Release();
@@ -1066,6 +1492,270 @@ void d3d_passes_projection(const float *m) {
     fp_update();
 }
 
+#if defined(__APPLE__)
+/* 1 when the device renders single-pass stereo: LB_STEREO_MULTIVIEW=1 and a Vulkan device with multiview and
+ * layered rendering. Otherwise DXVK renders mono (dxvk_stereo.h). */
+extern "C" int dxvk_stereo_multiview_enabled(void *device);
+#endif
+
+/* LB_HIDDEN_DRAWS (diagnostic, off by default): how many of a frame's draws write no pixels at all, per pass class,
+ * and, with 2, how many of those were on screen and hidden by depth or stencil (occlusion culling could have skipped
+ * the ones hidden by depth; it cannot predict stencil masking, so the hidwin line splits the two by stencil state).
+ *   1  Each draw the game makes goes inside its own D3DQUERYTYPE_OCCLUSION query (Issue BEGIN just before the real
+ *      draw, END just after): the samples that passed the depth, stencil and alpha tests.
+ *   2  Also, just before that, each draw with the depth test or the stencil test on is drawn once more inside a
+ *      second query with the depth test, depth writes, stencil and colour writes off (states put back after): its
+ *      coverage, the samples it has on screen after clipping, culling and alpha test. That probe changes no pixel,
+ *      depth or stencil value. A draw with no samples is then "off" (no coverage: outside the view, back-facing,
+ *      alpha-tested away) or hidden by depth or stencil (coverage, but every sample failed the depth or stencil
+ *      test). Doubles the GPU's draws.
+ * The queries are read without flushing a few frames later, and each frame gets one line once its last query is in:
+ *   hid <frame> <class>=<zero>/<measured>/<tiny>/<off> ... unm=<n> lost=<n>
+ * for each class that drew: draws with 0 samples / draws measured / draws with 1-63 samples (about 8x8 pixels or
+ * less) / draws with 0 samples and no coverage (mode 2; a draw with both the depth and stencil tests off counts as
+ * off when it has 0 samples; in mode 1 off is only those). unm counts draws not measured (made while one of the
+ * game's own occlusion queries was open, since two active occlusion queries are invalid in Vulkan; or past HID_MAX
+ * draws); lost counts queries that gave no result. Every 300 read frames a "hidwin" line per class adds the depth
+ * and stencil state of the draws, from GetRenderState at the draw:
+ *   hidwin <first>-<last> <class> draws=<n> zero=<n> off=<n> tiny=<n> hidden=<n> hidden_st=<n> hidden_nost=<n>
+ *          zoff=<n> zoff_zero=<n> zwoff=<n> nocolor=<n> stencil=<n> stencil_zero=<n> atest=<n> atest_zero=<n>
+ *          zfunc=<count per D3DCMPFUNC 0-8>
+ * hidden: zero samples but not off (zero - off): in mode 2 hidden by depth or stencil, in mode 1 only that a depth or
+ * stencil test was on (on screen or not); hidden_st / hidden_nost: those with the
+ * stencil test on / off (hidden_nost is hidden by depth alone). zoff: depth test off; zwoff: depth writes off;
+ * nocolor: render target 0's COLORWRITEENABLE is 0 (depth only, unless the draw writes RT1-3, whose masks are not
+ * looked at); stencil: stencil test on; zfunc: draws with the depth test on only. Hidden by depth means hidden by the
+ * depth written before the draw: the measure depends on the order the game draws in.
+ * Stereo: a query covers both eyes, so 0 means 0 samples in both eyes in either mode. The tiny bucket does not: with
+ * multiview the DXVK fork reads both view slots and returns their average rounded up (1-63 is per eye), with
+ * LB_STEREO_DUP both copies of the draw land in one query and are summed (1-63 is both eyes together). Compare tiny
+ * counts only between runs in the same stereo mode.
+ * Needs the pass classes, so it turns the pass hooks on (like LB_FP=1, without the per-frame "pass" lines unless
+ * LB_PASSES is set too). Off, it costs a test of g_hidden_draws at each hook: three per draw (probe, begin, end),
+ * one per IDirect3DQuery9::Issue and one per Present.
+ * One device: the switch is read and the device kept on the first CreateDevice only (passes_init), as gpu_init does;
+ * Skyrim makes one. The queries (up to HID_RING x HID_MAX x 2) are created as needed and never released, and nothing
+ * tears them down if the device goes away. Fine for a diagnostic run, not for a second device. */
+int g_hidden_draws;
+static IDirect3DDevice9 *g_hid_dev;  // the real device (CreateDevice), not AddRef'd; see "One device" above
+enum { HID_MAX = 6144, HID_RING = 8, HID_WINDOW = 300, HID_TINY = 64 };
+// HidFrame::z bits
+enum { HZ_DEPTH = 1, HZ_ZWRITE = 2, HZ_ATEST = 4, HZ_NOCOLOR = 8, HZ_ZFUNC_SHIFT = 4, HZ_STENCIL = 0x100 };
+struct HidFrame {
+    IDirect3DQuery9 *q[HID_MAX];   // samples of the draw
+    IDirect3DQuery9 *qc[HID_MAX];  // its coverage (mode 2)
+    int8_t cls[HID_MAX];
+    // bit 0 depth test on, 1 depth write on, 2 alpha test on, 3 no colour writes to RT0, 4-7 D3DZFUNC, 8 stencil on
+    uint16_t z[HID_MAX];
+    bool probed[HID_MAX];
+    int n, frame, unmeasured;
+    bool pending;
+};
+static HidFrame *g_hid_ring;   // HID_RING frames, allocated when the switch is on
+static int g_hid_cur, g_hid_drops, g_hid_presents, g_hid_guest_drops;
+static IDirect3DQuery9 *g_hid_open;            // the query around the draw being made
+static bool g_hid_probed;                      // the draw being made had a coverage probe
+// The game's occlusion queries begun and not yet ended, with the Present count at their BEGIN. One left open longer
+// than HID_RING Presents (released while begun, or never ended) is dropped at Present with a log line, so it does not
+// make every later draw unmeasured (if the game really does keep one open that long, later draws inside it are
+// wrapped again, two active occlusion queries; the log line marks where). Keyed by pointer, so a released query's
+// address reused by a new one is the same entry (harmless: its next BEGIN/END updates it).
+struct HidGuest { IDirect3DQuery9 *q; int since; };
+static std::vector<HidGuest> g_hid_guest;
+struct HidClass {
+    long draws, zero, off, tiny, hidden, hidden_st, zoff, zoff_zero, zwoff, nocolor, stencil, stencil_zero, atest,
+        atest_zero, zfunc[9];
+};
+static HidClass g_hid_win[PASS_COUNT];
+static int g_hid_win_frames, g_hid_win_first;
+// states the coverage probe turns off, and what it sets them to
+static const D3DRENDERSTATETYPE k_hid_states[] = {D3DRS_ZENABLE, D3DRS_ZWRITEENABLE, D3DRS_STENCILENABLE,
+    D3DRS_COLORWRITEENABLE, D3DRS_COLORWRITEENABLE1, D3DRS_COLORWRITEENABLE2, D3DRS_COLORWRITEENABLE3};
+static DWORD g_hid_saved[sizeof k_hid_states / sizeof k_hid_states[0]];
+
+static void hidden_init(IDirect3DDevice9 *d) {
+    const char *e = getenv("LB_HIDDEN_DRAWS");
+    g_hidden_draws = e ? atoi(e) : 0;
+    if (g_hidden_draws != 1 && g_hidden_draws != 2) { g_hidden_draws = 0; return; }
+    g_hid_dev = d;
+    g_hid_ring = (HidFrame *)calloc(HID_RING, sizeof(HidFrame));
+    if (!g_hid_ring) { g_hidden_draws = 0; return; }
+    LOG("LB_HIDDEN_DRAWS=%d: each draw in an occlusion query%s; \"hid\" lines give draws with no samples per pass class",
+        g_hidden_draws, g_hidden_draws == 2 ? ", with a coverage probe" : "");
+}
+
+static bool hidden_measurable(const HidFrame &h) {
+    return h.n < HID_MAX && g_hid_guest.empty() && g_last_class >= 0;
+}
+
+static IDirect3DQuery9 *hidden_query(IDirect3DQuery9 *&q) {
+    if (!q && (FAILED(g_hid_dev->CreateQuery(D3DQUERYTYPE_OCCLUSION, &q)) || !q)) {
+        LOG("LB_HIDDEN_DRAWS: CreateQuery(OCCLUSION) failed; off");
+        q = nullptr;
+        g_hidden_draws = 0;
+    }
+    return q;
+}
+
+// Mode 2, before the draw: if it is to be measured and has the depth or stencil test on, start its coverage probe
+// (the caller then makes the same draw once more and calls d3d_hidden_probe_done).
+bool d3d_hidden_probe(void) {
+    g_hid_probed = false;
+    if (g_hidden_draws != 2) return false;
+    HidFrame &h = g_hid_ring[g_hid_cur];
+    if (!hidden_measurable(h)) return false;
+    DWORD zen = 0, sten = 0;
+    g_hid_dev->GetRenderState(D3DRS_ZENABLE, &zen);
+    g_hid_dev->GetRenderState(D3DRS_STENCILENABLE, &sten);
+    if (!zen && !sten) return false;
+    IDirect3DQuery9 *q = hidden_query(h.qc[h.n]);
+    if (!q) return false;
+    for (size_t i = 0; i < sizeof k_hid_states / sizeof k_hid_states[0]; i++) {
+        g_hid_dev->GetRenderState(k_hid_states[i], &g_hid_saved[i]);
+        g_hid_dev->SetRenderState(k_hid_states[i], 0);
+    }
+    q->Issue(D3DISSUE_BEGIN);
+    return true;
+}
+
+void d3d_hidden_probe_done(void) {
+    HidFrame &h = g_hid_ring[g_hid_cur];
+    h.qc[h.n]->Issue(D3DISSUE_END);
+    for (size_t i = 0; i < sizeof k_hid_states / sizeof k_hid_states[0]; i++)
+        g_hid_dev->SetRenderState(k_hid_states[i], g_hid_saved[i]);
+    g_hid_probed = true;
+}
+
+void d3d_hidden_begin(void) {
+    HidFrame &h = g_hid_ring[g_hid_cur];
+    g_hid_open = nullptr;
+    if (!hidden_measurable(h)) { h.unmeasured++; return; }
+    IDirect3DQuery9 *q = hidden_query(h.q[h.n]);
+    if (!q) return;
+    DWORD zen = 0, zw = 0, zf = 0, at = 0, cw = 0, sten = 0;
+    g_hid_dev->GetRenderState(D3DRS_ZENABLE, &zen);
+    g_hid_dev->GetRenderState(D3DRS_ZWRITEENABLE, &zw);
+    g_hid_dev->GetRenderState(D3DRS_ZFUNC, &zf);
+    g_hid_dev->GetRenderState(D3DRS_ALPHATESTENABLE, &at);
+    g_hid_dev->GetRenderState(D3DRS_COLORWRITEENABLE, &cw);  // RT0 only
+    g_hid_dev->GetRenderState(D3DRS_STENCILENABLE, &sten);
+    h.cls[h.n] = (int8_t)g_last_class;
+    h.z[h.n] = (uint16_t)((zen ? HZ_DEPTH : 0) | (zw ? HZ_ZWRITE : 0) | (at ? HZ_ATEST : 0) | ((cw & 0xF) ? 0 : HZ_NOCOLOR)
+                          | ((zf & 0xF) << HZ_ZFUNC_SHIFT) | (sten ? HZ_STENCIL : 0));
+    h.probed[h.n] = g_hid_probed;
+    g_hid_probed = false;
+    q->Issue(D3DISSUE_BEGIN);
+    g_hid_open = q;
+}
+
+void d3d_hidden_end(void) {
+    if (!g_hid_open) return;
+    g_hid_open->Issue(D3DISSUE_END);
+    g_hid_open = nullptr;
+    g_hid_ring[g_hid_cur].n++;
+}
+
+void d3d_hidden_guest_issue(IDirect3DQuery9 *q, uint32_t flags) {
+    if (q->GetType() != D3DQUERYTYPE_OCCLUSION) return;
+    auto it = std::find_if(g_hid_guest.begin(), g_hid_guest.end(), [q](const HidGuest &g) { return g.q == q; });
+    if (flags & D3DISSUE_BEGIN) {
+        if (it == g_hid_guest.end()) g_hid_guest.push_back({q, g_hid_presents});
+        else it->since = g_hid_presents;  // BEGIN again restarts the query
+    } else if (it != g_hid_guest.end()) {
+        g_hid_guest.erase(it);
+    }
+}
+
+// At Present: forget the game's occlusion queries left begun for more than HID_RING frames (a query that spans a
+// Present or two is legal, so not every Present).
+static void hidden_guest_present(void) {
+    g_hid_presents++;
+    for (auto it = g_hid_guest.begin(); it != g_hid_guest.end();) {
+        if (g_hid_presents - it->since <= HID_RING) { ++it; continue; }
+        if (g_hid_guest_drops++ < 10 || g_hid_guest_drops % 100 == 0)
+            LOG("hid: game occlusion query %p begun %d frames ago and not ended; no longer tracked (%d so far)",
+                (void *)it->q, g_hid_presents - it->since, g_hid_guest_drops);
+        it = g_hid_guest.erase(it);
+    }
+}
+
+static void hidden_window_log(int last) {
+    for (int k = 0; k < PASS_COUNT; k++) {
+        const HidClass &w = g_hid_win[k];
+        if (!w.draws) continue;
+        char zf[128];
+        int n = 0;
+        for (int i = 0; i < 9 && n < (int)sizeof zf; i++) n += snprintf(zf + n, sizeof zf - n, "%s%ld", i ? "," : "", w.zfunc[i]);
+        LOG("hidwin %d-%d %s draws=%ld zero=%ld off=%ld tiny=%ld hidden=%ld hidden_st=%ld hidden_nost=%ld zoff=%ld "
+            "zoff_zero=%ld zwoff=%ld nocolor=%ld stencil=%ld stencil_zero=%ld atest=%ld atest_zero=%ld zfunc=%s",
+            g_hid_win_first, last, k_pass_names[k], w.draws, w.zero, w.off, w.tiny, w.hidden, w.hidden_st,
+            w.hidden - w.hidden_st, w.zoff, w.zoff_zero, w.zwoff, w.nocolor, w.stencil, w.stencil_zero, w.atest,
+            w.atest_zero, zf);
+    }
+    memset(g_hid_win, 0, sizeof g_hid_win);
+    g_hid_win_frames = 0;
+}
+
+// Reads every frame whose queries are all in, oldest first (the GPU finishes them in order).
+static void hidden_collect(void) {
+    for (int i = 1; i <= HID_RING; i++) {
+        HidFrame &h = g_hid_ring[(g_hid_cur + i) % HID_RING];
+        if (!h.pending) continue;
+        DWORD v = 0;
+        if (h.q[h.n - 1]->GetData(&v, sizeof v, 0) != S_OK) return;  // later frames are not in either
+        int zero[PASS_COUNT] = {}, meas[PASS_COUNT] = {}, tiny[PASS_COUNT] = {}, off[PASS_COUNT] = {}, lost = 0;
+        if (!g_hid_win_frames) g_hid_win_first = h.frame;
+        for (int j = 0; j < h.n; j++) {
+            DWORD s = 0, cov = 1;
+            if (h.q[j]->GetData(&s, sizeof s, 0) != S_OK) { lost++; continue; }
+            if (h.probed[j] && h.qc[j]->GetData(&cov, sizeof cov, 0) != S_OK) { lost++; continue; }
+            const int k = h.cls[j];
+            const unsigned z = h.z[j];
+            // no samples on screen at all (unprobed: no depth or stencil test that could have rejected them)
+            const bool none = s == 0 && (h.probed[j] ? cov == 0 : !(z & (HZ_DEPTH | HZ_STENCIL)));
+            const unsigned zfunc = (z >> HZ_ZFUNC_SHIFT) & 0xF;
+            HidClass &w = g_hid_win[k];
+            meas[k]++; w.draws++;
+            if (s == 0) { zero[k]++; w.zero++; }
+            else if (s < HID_TINY) { tiny[k]++; w.tiny++; }
+            if (none) { off[k]++; w.off++; }
+            else if (s == 0) { w.hidden++; w.hidden_st += (z & HZ_STENCIL) != 0; }  // hidden by depth or stencil
+            if (!(z & HZ_DEPTH)) { w.zoff++; w.zoff_zero += s == 0; }
+            if (!(z & HZ_ZWRITE)) w.zwoff++;
+            if (z & HZ_STENCIL) { w.stencil++; w.stencil_zero += s == 0; }
+            if (z & HZ_ATEST) { w.atest++; w.atest_zero += s == 0; }
+            if (z & HZ_NOCOLOR) w.nocolor++;
+            if ((z & HZ_DEPTH) && zfunc <= 8) w.zfunc[zfunc]++;
+        }
+        char line[512];
+        int n = snprintf(line, sizeof line, "hid %d", h.frame);
+        for (int k = 0; k < PASS_COUNT && n < (int)sizeof line; k++)
+            if (meas[k]) n += snprintf(line + n, sizeof line - n, " %s=%d/%d/%d/%d", k_pass_names[k], zero[k], meas[k], tiny[k], off[k]);
+        LOG("%s unm=%d lost=%d", line, h.unmeasured, lost);
+        h.pending = false;
+        h.n = h.unmeasured = 0;
+        if (++g_hid_win_frames >= HID_WINDOW) hidden_window_log(h.frame);
+    }
+}
+
+// At Present, before the real one: this frame's queries are issued; read what is in, then the next slot.
+static void hidden_present(int frame) {
+    if (!g_hidden_draws || !g_hid_ring) return;
+    HidFrame &h = g_hid_ring[g_hid_cur];  // never pending: the slot was cleared when the ring moved on to it
+    h.frame = frame;
+    h.pending = h.n > 0;
+    if (!h.pending) h.unmeasured = 0;
+    hidden_guest_present();
+    hidden_collect();
+    g_hid_cur = (g_hid_cur + 1) % HID_RING;
+    HidFrame &next = g_hid_ring[g_hid_cur];
+    if (next.pending) {  // still unread after HID_RING frames: give up on it
+        next.pending = false;
+        next.n = next.unmeasured = 0;
+        if (g_hid_drops++ < 10 || g_hid_drops % 100 == 0) LOG("hid: frame %d dropped unread (%d so far)", next.frame, g_hid_drops);
+    }
+}
+
 // After CreateDevice: reads the switches once and learns the targets the device starts with.
 static void flame_init(void);
 static void passes_init(IDirect3DDevice9 *d) {
@@ -1076,23 +1766,50 @@ static void passes_init(IDirect3DDevice9 *d) {
         const char *e = getenv("LB_PASSES"), *fp = getenv("LB_FP"), *eye = getenv("LB_STEREO_EYE_UNITS");
         g_passes_log = e ? atoi(e) : 0;
         // On by default with single-pass stereo (where the pass would be drawn twice); LB_DEPTH_COPY=0/1 decides.
+        // Off by default when DXVK falls back to mono, as in any mono run.
         const char *dc = getenv("LB_DEPTH_COPY"), *mv = getenv("LB_STEREO_MULTIVIEW");
-        g_depth_copy = dc ? (atoi(dc) ? 1 : 0) : (mv && !strcmp(mv, "1") ? 1 : 0);
+        bool multiview = mv && !strcmp(mv, "1");
+#if defined(__APPLE__)
+        if (multiview) multiview = dxvk_stereo_multiview_enabled(d) != 0;
+#endif
+        g_depth_copy = dc ? (atoi(dc) ? 1 : 0) : (multiview ? 1 : 0);
+        // LB_SKIP_SCENE_DEPTH removes the pass LB_DEPTH_COPY replaces. Left on, its copy and skip could fire on a stray
+        // R32F draw late in the frame and put the late pass's first-person-only depth over the world's copy.
+        if (g_depth_copy && skip_scene_depth()) {
+            g_depth_copy = 0;
+            LOG("LB_DEPTH_COPY: off, LB_SKIP_SCENE_DEPTH=1 removes the pass it copies");
+        }
         if (g_depth_copy) LOG("LB_DEPTH_COPY: the R32F depth pass is a copy of the main pass's depth");
         if (const char *sc = getenv("LB_SKIP_CLASS")) {  // timing experiments: the picture is wrong by design
             for (int c = 0; c < PASS_COUNT; c++)
                 if (strstr(sc, k_pass_names[c])) g_skip_class_mask |= 1u << c;
             LOG("LB_SKIP_CLASS=%s: skipping pass classes mask %x", sc, g_skip_class_mask);
         }
+        // LB_SKIP_SCENE_DEPTH needs the classes too: the main pass's depth-stencil, and depth draws that should be gone.
         const bool fp_wanted = (fp && atoi(fp)) || getenv("LB_FP_SKIP") || (eye && atof(eye) != 0) || g_fp_flame
-                            || g_skip_class_mask || g_depth_copy == 1;
-        g_d3d_passes = g_passes_log || fp_wanted;
+                            || g_skip_class_mask || g_depth_copy == 1 || hud_layer_on() || skip_scene_depth();
+        if (const char *ps = getenv("LB_PASS_STATS")) {  // diagnostics: what the draws of these classes are
+            for (int c = 0; c < PASS_COUNT; c++)
+                if (strstr(ps, k_pass_names[c])) g_pass_stats_mask |= 1u << c;
+            for (const char *at = getenv("LB_PASS_STATS_AT"); at && *at;) {
+                g_pass_stats_at.push_back(atoi(at));
+                at = strchr(at, ',');
+                if (at) at++;
+            }
+            LOG("LB_PASS_STATS=%s: classes mask %x, kinds written at %zu frames%s", ps, g_pass_stats_mask,
+                g_pass_stats_at.size(), g_pass_stats_at.empty() ? " (every 300)" : "");
+        }
+        hidden_init(d);  // LB_HIDDEN_DRAWS needs each draw's class
+        g_d3d_passes = g_passes_log || fp_wanted || g_pass_stats_mask || g_hidden_draws;
         // without an LB_D3DTRACE range, LB_PASSES=2 looks at the first frame
         g_passdbg = g_passes_log == 2 && !getenv("LB_D3DTRACE");
         if (g_passes_log) LOG("LB_PASSES=%d: draws per pass class logged at each Present", g_passes_log);
-        else if (fp_wanted) LOG("first-person pass detection on (LB_FP, LB_FP_SKIP or LB_STEREO_EYE_UNITS)");
+        else if (fp_wanted)
+            LOG("pass classification on (LB_FP, LB_FP_SKIP, LB_STEREO_EYE_UNITS, LB_FP_FLAME_DEPTH, LB_SKIP_CLASS, "
+                "LB_DEPTH_COPY, LB_HUD_LAYER or LB_SKIP_SCENE_DEPTH)");
         if (g_d3d_passes) gpu_init(d);
     }
+    if (g_pass_stats_mask) pass_stats_forget();  // a new device: let go of the old one's shaders and declarations
     ps_s0_forget();  // a new device: its shaders are new objects
     if (!g_d3d_passes) return;
     d3d_passes_target(d);
@@ -1116,11 +1833,209 @@ static bool depth_copy_draw(void) {
     return true;
 }
 
+/* LB_SKIP_SCENE_DEPTH=1: no second scene pass for depth, in the game itself rather than at the bridge.
+ *
+ * TESV 1.9.32 has three ways to give its effects the scene's depth as a texture, chosen once at renderer init
+ * (0xC6DBF0) and run per frame by 0xC95070, called from the batch renderer 0xC95280 after the main pass:
+ *   NVAPI   (byte 0x1BA75FD) NVIDIA only: NvAPI copies the depth buffer. Our runtime has no nvapi.dll.
+ *   RESZ    (byte 0x1BA75FF) AMD and Intel only, when CheckDeviceFormat accepts the 'RESZ' FOURCC: the game creates
+ *           an INTZ depth texture (0xC73810), binds it to sampler 0, draws one point with colour and depth writes
+ *           off, sets D3DRS_POINTSIZE to 0x7FA05000 and straight back to 1.0; the driver copies the depth buffer
+ *           into the texture. DXVK implements it (D3D9DeviceEx::ResolveZ, run when POINTSIZE changes to that value,
+ *           so at every resolve here). The game's samplers then get the INTZ texture (0xC74670).
+ *   redraw  otherwise (Apple GPUs report vendor 0x106B; NVIDIA without NvAPI): 0xC94C30 draws the whole batch list
+ *           again with a depth technique into the back-buffer-sized R32F target (500-790 draws in the runs so far).
+ * Who writes the byte (read in the lifted code): 0xC71080 turns the adapter's vendor ID into a class at 0x1BB086C
+ * (NVIDIA 1, AMD 2, Intel 3; any other vendor, Apple's included, leaves it 0). 0xC6DBF0 assigns the RESZ byte from its
+ * own CheckDeviceFormat('RESZ') result, but only for classes 2 and 3; for class 1 it tries NvAPI, and for class 0 it
+ * writes nothing. Those are the only two stores to the byte. So on Apple GPUs the 1 this switch writes after each
+ * GetAdapterIdentifier call stays (the game calls it before 0xC6DBF0 reads the byte: the Mac runs saw the depth pass
+ * at 0 draws); with LB_GPU_VENDOR=amd or intel the game assigns the byte itself, and DXVK accepts 'RESZ'. The vendor
+ * is not changed (it also picks the alpha-to-coverage hack). The first resolve is logged, and depth-pass draws seen
+ * with the switch on (the game still redrawing) are logged as a warning.
+ *
+ * The redraw's main-thread cost: 0.48-0.50 ms per frame on the Linux build (5.4-5.9% of the work), of which
+ * 0.40-0.47 ms is left with LB_DEPTH_COPY skipping its draws. Paired on the M5 in live stereo against LB_DEPTH_COPY=1,
+ * the median main-thread work per frame fell 0.23-0.55 ms by phase, with no measurable change in GPU time.
+ *
+ * Side effects:
+ *  - The sun-shadow mask pass is drawn at the back buffer's size instead of 3/4 of it, with its own depth-stencil,
+ *    and resolved too (a first RESZ, before the main pass draws). Its first-person draws become FP_OTHER (fp_kind).
+ *  - The late first-person pass still binds the R32F target but draws nothing into it, so the hands' and weapon's
+ *    depth is missing from it (seen on the M5 with a sword drawn). Not handled here.
+ *  - In stereo the picture changes in both eyes (on the M5 about 18% of pixels by more than 8 levels at a calm
+ *    frame, against 2-6% between runs). Traced to the sun shadows: on this path the game draws their mask as one
+ *    full-screen quad whose pixel shader rebuilds each pixel's position from the depth with the game's single
+ *    camera, so each eye's depth is unprojected with the wrong camera. twcclegg/dxvk-native#17 (LB_STEREO_REBUILD)
+ *    corrects that per view; with it about 2 points over the run-to-run noise are left, in both eyes alike.
+ *  - LB_DEPTH_COPY is turned off (passes_init).
+ * Our own readers of the R32F target (the immersive compositor's depth via the present tap, LB_SHOT's depth dumps,
+ * LB_FP_FLAME_DEPTH) get a copy instead. At the frame's first resolve made with the main pass's depth-stencil bound
+ * (the one bound at the frame's first PASS_MAIN draw, so the mask pass's earlier resolve never matches), that
+ * depth-stencil is copied with dxvk_copy_depth_to_float (every stereo layer, as LB_DEPTH_COPY), once per frame, into
+ * an R32F texture of our own at back-buffer size, which is named as the frame's scene depth (d3d_scene_depth_publish).
+ * The game's own R32F target is not used: while it was tracked (learnt at creation or bind, forgotten when the guest
+ * released it), the M1 in live stereo had no copy target in any frame after the switch to third person, so the game
+ * most likely releases it there, and third person never binds it to teach it again. The late
+ * first-person pass binds it but draws nothing into it. Our copy costs one more back-buffer-sized R32F texture (two
+ * layers with multiview); it is released before Reset and made again at the next copy. With an A8R8G8B8 scene target
+ * (bFloatPointRenderTarget=0) no draw is PASS_MAIN, so no resolve matches; that is logged. The copy runs whether or
+ * not anything reads it (in the immersive space on the headset something always does). The copy needs the main
+ * pass's depth-stencil at exactly the back buffer's size and not multisampled (dxvk_copy_depth_to_float refuses
+ * anything else): with in-game antialiasing, or a depth-stencil larger than the back buffer, it fails every frame
+ * (logged three times) and the compositor gets no depth. Unlike LB_DEPTH_COPY there is no falling back to the
+ * game's own pass.
+ * Multiview needs two things from the DXVK fork, both in the pinned commit: ResolveZ copies every layer
+ * (twcclegg/dxvk-native#14; before it the game's own depth reads saw a stale right eye), and the sun shadows are
+ * rebuilt per view (twcclegg/dxvk-native#17, above; its LB_STEREO_REBUILD line appears in the log). */
+IDirect3DSurface9 *d3d_scene_depth_target(void);    // hud_screen.cpp
+void d3d_scene_depth_publish(IDirect3DSurface9 *s);  // hud_screen.cpp
+void d3d_scene_depth_reset(void);                    // hud_screen.cpp
+// Our own R32F copy of the scene's depth (back-buffer size, render-target usage, so it has the back buffer's stereo
+// layers by the same rule as the game's target). Made at the first copy, released before Reset (scene_depth_release)
+// and made again after. The guest never sees it.
+static IDirect3DTexture9 *g_resz_own_tex;
+static IDirect3DSurface9 *g_resz_own;
+static uint32_t g_resz_own_w, g_resz_own_h;
+static int g_resz_frame;     // resolves this frame
+static bool g_resz_matched;  // ... one of them with the main pass's depth-stencil bound
+static bool g_resz_copied;   // this frame's copy is done (one per frame)
+
+static void scene_depth_skip_read(void) {
+    const char *e = getenv("LB_SKIP_SCENE_DEPTH");
+    g_skip_scene_depth = e && atoi(e) ? 1 : 0;
+#ifndef GAME_SKYRIM
+    g_skip_scene_depth = 0;  // the addresses are TESV 1.9.32's
+#endif
+    if (!g_skip_scene_depth) return;
+    LOG("LB_SKIP_SCENE_DEPTH: the game resolves its depth buffer (RESZ) instead of drawing the scene again");
+}
+
+static bool skip_scene_depth(void) {
+    if (g_skip_scene_depth < 0) scene_depth_skip_read();
+    return g_skip_scene_depth == 1;
+}
+
+static void scene_depth_skip_apply(void) {
+    if (!skip_scene_depth()) return;
+#ifdef GAME_SKYRIM
+    M8(0x1BA75FF) = 1;  // the renderer's "RESZ available" byte (0xC6DBF0 writes it only on AMD and Intel, see above)
+#endif
+}
+
+// Release our copy (before Reset, which fails while a default-pool resource is alive, and on a size change).
+static void scene_depth_release(void) {
+    if (!g_resz_own) return;
+    if (d3d_scene_depth_target() == g_resz_own) d3d_scene_depth_reset();
+    g_resz_own->Release();
+    g_resz_own_tex->Release();
+    g_resz_own = nullptr;
+    g_resz_own_tex = nullptr;
+}
+
+// Our copy at the back buffer's current size, made if needed; null if it can't be made (logged).
+static IDirect3DSurface9 *scene_depth_own(IDirect3DDevice9 *d) {
+    if (g_resz_own && g_resz_own_w == g_bb_w && g_resz_own_h == g_bb_h) return g_resz_own;
+    scene_depth_release();
+    static int failed;
+    HRESULT hr = d->CreateTexture(g_bb_w, g_bb_h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_R32F, D3DPOOL_DEFAULT,
+                                  &g_resz_own_tex, nullptr);
+    if (SUCCEEDED(hr)) hr = g_resz_own_tex->GetSurfaceLevel(0, &g_resz_own);
+    if (FAILED(hr) || !g_resz_own) {
+        if (failed++ % 600 == 0)
+            LOG("LB_SKIP_SCENE_DEPTH: can't make the %ux%u R32F depth copy (hr %08x): no depth for the compositor",
+                g_bb_w, g_bb_h, (uint32_t)hr);
+        if (g_resz_own_tex) g_resz_own_tex->Release();
+        g_resz_own_tex = nullptr;
+        g_resz_own = nullptr;
+        return nullptr;
+    }
+    g_resz_own_w = g_bb_w;
+    g_resz_own_h = g_bb_h;
+    static int made;
+    if (made++ < 8) LOG("LB_SKIP_SCENE_DEPTH: made the %ux%u R32F depth copy for the compositor", g_bb_w, g_bb_h);
+    return g_resz_own;
+}
+
+// The game bound an R32F surface as render target 0 (hud_screen.cpp). True when this mode publishes its own copy,
+// so the game's target must not replace it as the frame's scene depth (the late first-person pass binds it but
+// draws nothing into it, and third person never binds it).
+bool d3d_scene_depth_bound(IDirect3DSurface9 *) { return g_skip_scene_depth == 1; }
+
+// The frame's first main-pass draw (d3d_passes_draw): remember its depth-stencil.
+static void scene_depth_main_draw(void) {
+    IDirect3DSurface9 *ds = nullptr;
+    if (!g_pass_device || FAILED(g_pass_device->GetDepthStencilSurface(&ds)) || !ds) return;
+    g_resz_main_ds = ds;  // identity only
+    ds->Release();
+}
+
+// The main pass's resolve: copy the depth-stencil into our R32F copy and name it as this frame's scene depth.
+static void scene_depth_copy(IDirect3DDevice9 *d, IDirect3DSurface9 *ds) {
+    g_resz_copied = true;  // once per frame, made or not: a later resolve could hold the late pass's first-person depth
+    IDirect3DSurface9 *target = scene_depth_own(d);
+    static int failed;
+    if (!target) return;
+    const long hr = dxvk_copy_depth_to_float(d, ds, target);
+    if (hr != 0) {
+        if (failed++ < 3) LOG("LB_SKIP_SCENE_DEPTH: depth copy for the compositor failed (hr %08lx)", (unsigned long)hr);
+        return;
+    }
+    d3d_scene_depth_publish(target);  // whether or not the game binds the target later this frame
+    static bool logged;
+    if (!logged) {
+        logged = true;
+        LOG("LB_SKIP_SCENE_DEPTH: the main pass's depth is copied for the compositor (from frame %d)",
+            g_frame + 1);
+    }
+}
+
+// After the game's SetRenderState(D3DRS_POINTSIZE, RESZ) (generated SetRenderState): DXVK has resolved the bound
+// depth-stencil into the INTZ texture. The mask pass resolves its own depth-stencil before the main pass draws; only
+// the resolve with the main pass's depth-stencil is the world's.
+void d3d_scene_depth_resz(IDirect3DDevice9 *d) {
+    if (g_skip_scene_depth != 1) return;
+    g_resz_frame++;
+    static bool seen;
+    if (!seen) {
+        seen = true;
+        LOG("LB_SKIP_SCENE_DEPTH: the game resolved its depth (RESZ) at frame %d: its depth pass is off", g_frame + 1);
+    }
+    IDirect3DSurface9 *ds = nullptr;
+    if (FAILED(d->GetDepthStencilSurface(&ds)) || !ds) return;
+    if ((void *)ds == g_resz_main_ds) {
+        g_resz_matched = true;
+        if (g_d3d_passes) g_pass_frame.seen_depth = true;  // effects after this point are "fx", as after the redraw
+        if (!g_resz_copied) scene_depth_copy(d, ds);
+    }
+    ds->Release();
+}
+
+// At Present (passes_present, before the frame's classes are cleared): warnings about this frame, then a new frame.
+static void scene_depth_present(void) {
+    if (g_skip_scene_depth != 1) return;
+    const int depth_draws = g_d3d_passes ? g_pass_frame.cls[PASS_DEPTH].draws : 0;
+    static int warned_draws, warned_unmatched, warned_none;
+    if (depth_draws && warned_draws++ % 600 == 0)
+        LOG("LB_SKIP_SCENE_DEPTH: WARNING: %d depth-pass draws into the R32F target at frame %d (%d resolves): the game "
+            "still draws its depth pass", depth_draws, g_frame, g_resz_frame);
+    if (g_resz_frame && !g_resz_matched && warned_unmatched++ % 600 == 0)
+        LOG("LB_SKIP_SCENE_DEPTH: %d resolves at frame %d, none with the main pass's depth-stencil bound (%s): no depth "
+            "copy for the compositor", g_resz_frame, g_frame, g_resz_main_ds ? "another was" : "no main-pass draw seen");
+    if (!g_resz_frame && g_resz_main_ds && warned_none++ % 600 == 0)
+        LOG("LB_SKIP_SCENE_DEPTH: frame %d drew a main pass but made no resolve: no fresh depth for the compositor",
+            g_frame);
+    g_resz_main_ds = nullptr;
+    g_resz_frame = 0;
+    g_resz_matched = g_resz_copied = false;
+}
+
 static void passes_present(void) {
     g_pass_biggest = g_pass_biggest_now;
     g_pass_biggest_now = PassTarget();
     for (int c = 0; c < PASS_COUNT && c < 16; c++) g_pass_draws_last[c] = (int)g_pass_frame.cls[c].draws;
     g_depth_copied = false;
+    scene_depth_present();
     if (g_ui_shift_on) {
         static const float zero[4] = {0, 0, 0, 0};
         dxvk_stereo_set_view_ui_offsets(zero, zero);
@@ -1131,6 +2046,7 @@ static void passes_present(void) {
     if (!g_d3d_passes) return;
     g_pass_frame.fp_late = g_pass_frame.fp_proj = g_pass_frame.overlay_proj = false;
     fp_update();
+    if (g_pass_stats_mask) pass_stats_present(platform_frame_count());
     if (!g_passes_log) { g_pass_frame = PassFrame(); return; }
     passdbg_flush();
     const PassFrame &f = g_pass_frame;
@@ -1263,11 +2179,12 @@ void d3d_fp_target(IDirect3DDevice9 *d) {
     d->GetRenderTarget(0, &rt);
     d->GetDepthStencilSurface(&ds);
     d->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb);
-    if (rt) rt->GetDesc(&desc);
-    g_fp_target = {rt, desc.Width, desc.Height, (uint32_t)desc.Format, ds != nullptr, rt && rt == bb};
+    IDirect3DSurface9 *seen = rt && rt == g_hud_rt && bb ? bb : rt;  // LB_HUD_LAYER: its target is the back buffer
+    if (seen) seen->GetDesc(&desc);
+    g_fp_target = {seen, desc.Width, desc.Height, (uint32_t)desc.Format, ds != nullptr, seen && seen == bb};
     const FpTarget &t = g_fp_target;
     // the late pass goes on into other back-buffer-sized targets, and ends at any other
-    if (g_fp_frame.late && (!rt || t.bb || t.w != g_bb_w || t.h != g_bb_h)) g_fp_frame.late = false;
+    if (g_fp_frame.late && (!seen || t.bb || t.w != g_bb_w || t.h != g_bb_h)) g_fp_frame.late = false;
     fpd_update();
     if (rt) rt->Release();
     if (ds) ds->Release();
@@ -1961,9 +2878,9 @@ static void pace_present(void) {
 static void pace_present(void) {}
 #endif
 
-/* The game's main world camera as it was last set up (TESV 1.9.32.0.8, docs/VISION_PRO_PLAN.md M3): NiCamera W =
- * *(*(0x1B2E8BC)+0xB8); world rotation +0x54 (3x3, row-major), translation +0x78, frustum tangents l r t b +0xE8,
- * near/far +0xF8. Read at Present, i.e. for the frame being shown. */
+/* The game's main world camera as it was last set up (TESV 1.9.32.0.8; docs/VISION_PRO_PLAN.md, "Game camera
+ * addresses"): NiCamera W = *(*(0x1B2E8BC)+0xB8); world rotation +0x54 (3x3, row-major), translation +0x78,
+ * frustum tangents l r t b +0xE8, near/far +0xF8. Read at Present, i.e. for the frame being shown. */
 struct GameCamera { float rot[9], pos[3], frustum[6]; };  /* 18 floats */
 static bool game_camera_read(GameCamera *out) {
     uint32_t root = M32(0x1B2E8BC);
@@ -2016,6 +2933,9 @@ extern "C" int skyrim_frame_eye(float *k_out) {
     return g_frame_eye;
 }
 
+/* The number of the frame being presented, as LB_SHOT numbers it (ipad/tap_shot.mm reads it from the present tap). */
+extern "C" int skyrim_present_frame(void) { return g_frame; }
+
 /* LB_FOV: the game's field of view in degrees at its 4:3 reference (65 by default, about 81 degrees across at
  * 16:9), written to PlayerCamera worldFOV (+0xAC) and firstPersonFOV (+0xB0) as the console's fov command
  * does. Head tracking wants it wider than the headset shows.
@@ -2024,8 +2944,13 @@ extern "C" int skyrim_frame_eye(float *k_out) {
  * both eyes' whole frusta, plus its margin, fit inside it (skyrim_eye_fov_request). With LB_FOV unset or
  * LB_FOV=eyes, the field of view is set from that and the back buffer's aspect: the game's vertical tangent is
  * 0.75 tan(fov/2) and its horizontal one that times the aspect, so tan(fov/2) = max(y, x / aspect) / 0.75. A number
- * in LB_FOV always wins. Without eye views no request is made and nothing changes. */
+ * in LB_FOV always wins. Without eye views no request is made and nothing changes. Eye views only take effect with
+ * live single-pass stereo, so without it (LB_STEREO_MULTIVIEW unset, or DXVK rendering mono) the request is
+ * ignored and the game keeps its own field of view. */
 static std::atomic<float> g_eye_fov_x{0}, g_eye_fov_y{0};
+#if defined(__APPLE__)
+static bool stereo_live_multiview(void);
+#endif
 extern "C" void skyrim_eye_fov_request(float tan_x, float tan_y) {
     g_eye_fov_x = tan_x;
     g_eye_fov_y = tan_y;
@@ -2041,7 +2966,15 @@ static void game_fov_apply(void) {
     float use = fov;
     if (from_eyes) {
         static float last;
-        const float x = g_eye_fov_x, y = g_eye_fov_y;
+        float x = g_eye_fov_x, y = g_eye_fov_y;
+#if defined(__APPLE__)
+        if (x > 0 && y > 0 && !stereo_live_multiview()) {
+            static bool logged;
+            if (!logged) LOG("eye views: no live single-pass stereo; the game keeps its field of view");
+            logged = true;
+            x = y = 0;
+        }
+#endif
         if (x > 0 && y > 0 && g_bb_w && g_bb_h) {
             const float t = fmaxf(y, x * (float)g_bb_h / (float)g_bb_w) / 0.75f;
             use = fminf(2.0f * atanf(t) * 57.29578f, 150.0f);
@@ -2299,6 +3232,7 @@ struct StereoState {
 };
 static StereoState g_stereo;
 static bool stereo_live_multiview(void);
+static IDirect3DDevice9 *g_stereo_device;  // the presenting device, set before stereo_init
 
 static void stereo_init(void) {
     StereoState &st = g_stereo;
@@ -2418,6 +3352,7 @@ static void stereo_write_info(const char *tag, const StereoSlot &slot, int base)
 
 // Before Present: capture the frame if it belongs to a group.
 static void stereo_before_present(IDirect3DDevice9 *d) {
+    g_stereo_device = d;
     if (!g_stereo.init) stereo_init();
     if (!g_stereo.on) return;
     int base = 0;
@@ -2482,9 +3417,20 @@ static void stereo_ui_overlay(bool on) {
     dxvk_stereo_set_clip_shift(on || (st.fp_only && fp_kind() == FP_NONE) ? 0.0f : st.k_applied);
 }
 
+/* LB_STEREO_MULTIVIEW=1 and the device really renders multiview: DXVK falls back to mono when the Vulkan device
+ * lacks multiview or layered rendering (the visionOS simulator). Then the eye offset must not be applied either,
+ * or the one picture is the left eye's. Decided at the first Present, when the device is known. */
 static bool stereo_live_multiview(void) {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("LB_STEREO_MULTIVIEW"); on = e && !strcmp(e, "1"); }
+    if (on < 0) {
+        const char *e = getenv("LB_STEREO_MULTIVIEW");
+        if (!e || strcmp(e, "1")) on = 0;
+        else if (!g_stereo_device) return false;
+        else {
+            on = dxvk_stereo_multiview_enabled(g_stereo_device) ? 1 : 0;
+            if (!on) LOG("stereo: LB_STEREO_MULTIVIEW=1 but the device renders mono (see DXVK's log); no eye offset");
+        }
+    }
     return on == 1;
 }
 
@@ -2633,6 +3579,13 @@ static void stereo_late_report(void) {
     frames = 0;
     memset(counts, 0, sizeof counts);
 }
+/* LB_STEREO_DEBUG_HUD=X (live multiview, checks only): the interface in view 1 (the right eye) only is moved X in
+ * clip units, i.e. left by X/2 of the picture's width (DXVK subtracts it). The left eye is untouched, so a capture
+ * shows which eye it really holds. Needs the world camera (in game, not the main menu). */
+static float stereo_debug_hud(void) {
+    static const float x = [] { const char *e = getenv("LB_STEREO_DEBUG_HUD"); return e ? (float)atof(e) : 0.0f; }();
+    return x;
+}
 static void stereo_after_present(void) {
     StereoState &st = g_stereo;
     if (!st.on) return;
@@ -2686,6 +3639,7 @@ static void stereo_after_present(void) {
             g_ui_k[0][0] = 2.0f / (r - l) * -st.d / hud_units;  // a point hud_units away: clip offset k / w, w = depth
             g_ui_k[1][0] = -g_ui_k[0][0];
         }
+        g_ui_k[1][0] += stereo_debug_hud();
         if (use_matrices) {
             { std::lock_guard<std::mutex> hold(g_stereo_eyes_lock); g_eyes_drawing = eyes; }
             memcpy(g_live_m_world, m, sizeof m);
@@ -2936,15 +3890,18 @@ void B_IDirect3DDevice9_Present(CPU *c) {
     g_frame_eye_k = g_stereo.on ? g_stereo.k_applied : 0.0f;
     game_fov_apply();
     dxvk_present_tap_set_depth(menu_open() ? nullptr : d3d_scene_depth_target());
+    if (hud_layer_on()) hud_layer_present(d);
 #endif
     platform_present_draws(g_d3d_draws);
     g_d3d_draws = 0;
+    hidden_present(platform_frame_count());  // before passes_present resets the frame's classes
     passes_present();
     platform_present_begin();
     HRESULT hr = d->Present((const RECT *)GPTR(ARG(1)), dst, nullptr, (const RGNDATA *)GPTR(ARG(4)));
     platform_present_end();
 #if defined(__APPLE__)
     dxvk_present_tap_set_depth(nullptr);
+    if (hud_layer_on()) dxvk_present_tap_set_hud(nullptr);
     d3d_scene_depth_reset();
 #endif
     stereo_after_present();
