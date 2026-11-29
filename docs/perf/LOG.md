@@ -7,7 +7,7 @@ outside git.
 
 - From 2026-11-13 on, many results were first posted on issues #21 and #42. Entries that summarise them cite the
   comment: `#42-c11` is the 11th comment on #42 (linked at the end of this file). Dates are the local date of the
-  work.
+  work. The 28 Nov entries cite pull request #91 and issue #92 the same way (`#91-c2`, `#92-c5`).
 - Commit IDs in entries before 2026-11-18 predate that day's history rewrite; the old → new map is in
   [#42-c33].
 - **GPU time:** busy time measured under the frame cap is not a cost measure on Apple GPUs, which clock down when
@@ -1004,6 +1004,86 @@ Measured with a scripted scene (`coc riverwood`, `bat fpflame`: iron sword and F
   6 rounds): GPU −1.16 / −1.15 ms in Riverwood, −1.47 / −1.85 / −2.26 ms in the boss fight (calm / early / late),
   about −20%; capped at 45, frame time equal. The two INI keys change the picture. ([#42-c46])
 
+## 2026-11-28 — headset session, unattended: stereo boss fights, compositor arms, warm relaunch (#42)
+
+- **Setup:** the session called `fresh-eyes-1` on #42, in two parts. The headset was on wall power and kept
+  awake but not worn, so these are timings and log lines only: nothing here is a judgement of the picture or of
+  comfort. A staged build, not main: skyrim-apple branch `headset/fresh-eyes-1` at fc678e26 with dxvk-native
+  8ab830c7. By its run sheet (`docs/handoff/fresh-eyes-1-session.md` on that branch) that is the morning's main
+  (with #83, #84 and #87) plus the then-unmerged #66, #85, #69, #74, #71, #72, #75 and #76 and dxvk-native #7 to
+  #11. Settings: live stereo at 1600×1100 with eye views and late eyes, no `LB_FOV`, `LB_IMMERSIVE_REFINE=4`,
+  `LB_HUD_LAYER=1`, capped at 45 fps, plus `LB_FRAMETIMES`, `LB_IMMERSIVE_PASS_TIME` and `LB_PIPE_LOG`.
+  ([#42-c47])
+- **Launch check** (first launch after install, `riverwood-walk-avp`): drawable 1888×1792 colour and depth, 2
+  views; foveation off; HUD layer on; comfort INI defaults 3 of 3 added. Idle and run phases at 45 fps (p95
+  22.3 ms). 200 pipelines compiled at draw. Compositor, first lines: 3.78 ms of GPU per refresh (p95 4.25).
+  ([#42-c47])
+- **Boss fight, three runs** (`boss-fight-avp`; fps, mean frame ms, work mean / p95 ms; GPU busy is under the
+  cap, so not a cost measure; [#42-c47], [#42-c48]):
+
+  | Run | Calm | Early combat | Late combat | Compiled at draw | GPU busy | Thermal |
+  |---|---|---|---|---|---|---|
+  | 1, cold cache (first launch) | 45.0 fps | 24.7 fps, 40.5 ms (p95 45.5), work 24.9 / 42.7 | 34.4 fps, 29.1 ms (p95 39.1), work 13.7 / 29.4 | 404 (43.0 s; 177 over 50 ms) | 59.7%, 15.6 ms | → serious |
+  | 2, warm caches (relaunch, 5 min cool-down) | 45.0 fps | 34.2 fps, 29.3 ms (p95 37.4), work 17.3 / 32.5 | 28.8 fps, 34.7 ms, work 23.9 / 14.1 | 109 (15.6 s; 49 over 50 ms) | 62.5%, 15.1 ms | nominal → serious |
+  | 3, as 2 with `LB_PIPE_LOG=2` (5 min cool-down) | not reported | 28.8 fps, 34.7 ms, work 22.9 / 37.3 | 39.4 fps, 25.4 ms, work 15.2 / 27.1 | 130 (8.5 s) | 63.6% | nominal → serious |
+
+  Run 2's late mean is almost all three consecutive frames (8023–8025: 3.0, 4.2 and 5.3 s); without them its
+  late p95 is 26 ms. Run 3's worst frames are 6671–6673: 1.0, 0.5 and 6.1 s.
+- **The freezes are pipelines compiled at draw.** Run 2: 62 at-draw compiles between frames 8022 and 8025,
+  10.9 s in all; each one's nearest cached entry differs in `viewMask 0->3` and in the stereo sampler-layer bits
+  of spec constant 12. Run 2 recorded them, and in run 3 the same frames peak at 50 ms. Run 3 froze earlier
+  instead: 39 at-draw compiles at frames 6668–6674, 6.6 s in all, 37 of them differing only in `viewMask 0->3`
+  plus `sc12.depthFilter`, over 10 vertex and 24 pixel shaders (15 of the pixel shaders new in that run). The
+  cache pulled after run 1 holds 3,500 entries, 983 with view mask 3, so stereo entries are written. Reading
+  (inferred there): each run reaches some combat draws in stereo for the first time and their stereo variants
+  compile at draw; the cache converges run by run. ([#42-c48])
+- **Warm relaunch** (Riverwood): the bytecode cache created 608 shaders in 91 ms, and 12 pipelines compiled at
+  draw against 200 on the first launch. The compiled shaders survive a relaunch on the headset. ([#42-c47])
+- **Compositor arms** (Riverwood, standing about 58 s each, the last one walking; compositor GPU ms per refresh,
+  mean (p95), and the rate presented; b is `LB_IMMERSIVE_REFINE=2 LB_IMMERSIVE_REFINE_EXIT=0.25
+  LB_IMMERSIVE_SEED=1`): a, base, 3.39 (4.48), 90 Hz; b 3.22 (3.71), 45 Hz; c, b with `LB_IMMERSIVE_GRID=161x91`,
+  2.35 (3.20), 90 Hz; d, b with `LB_FRAME_REPEAT=1`, 3.17 (3.69), each frame shown for 2 refreshes, frames
+  22.2 ms apart; e, b with `LB_IMMERSIVE_MOTION=1`, walking, 2.71 (3.70), 90 Hz. The game held 45 fps in every
+  arm. Arm b again for 2 minutes: 3.1–3.5 ms and 44–45 Hz presented on every 5 s line, so the 45 Hz is steady;
+  c and e contain b's settings and present at 90 Hz. Unexplained. One reading offered and not shown: b's vertex
+  time makes it miss the 90 Hz deadline, and c's coarse grid (vertex 0.31 ms) avoids that. The vertex and
+  fragment times given for arm b differ between the two comments, so they are not copied here. ([#42-c47],
+  [#42-c48])
+- **Verdict:** combat does not hold 45 fps in these runs: early combat is 24.7–34.2 fps, with main-thread work
+  of 17.3–24.9 ms mean (p95 32.5–42.7) against 22.2 ms for the whole frame. None is a clean combat figure:
+  every run reached thermal state *serious*, and at-draw compiles took 43.0, 15.6 and 8.5 s of the runs. The
+  three-arm budget session (plan item 1) has still not been run. Still to do with a wearer: the looks for arms
+  a–e, the play probe (with the per-eye shadow check) and the HUD's placement. ([#42-c47])
+
+## 2026-11-28 — the visible-area mask's upper bound; sun shadows per eye (the M5; #91, #92)
+
+- **`LB_SCISSOR_BOUND`, without eye views** (#91 at 87c6b85 on main, dxvk 54615f95; boss fight, uncapped, live
+  stereo, `LB_FOV=119.8`, symmetric frustum, 6 alternating rounds; GPU ms per frame, off → `0.55`, a 45% cut):
+  calm 6.159 → 5.358 (−0.80 ± 0.03, 13.0%), early 8.409 → 6.900 (−1.51 ± 0.78, 17.9%), late 8.821 → 7.724
+  (−1.10 ± 1.02, 12.4%). Above the 8% bar the plan set, as an upper bound and without #80's switches.
+  ([#91-c1])
+- **The same on top of eye views** (eye views and both #80 switches in both arms, dxvk 74341dfe, 6 rounds; off →
+  `0.785`, a 21.5% cut, about the lens corners outside an inscribed ellipse, if the visible shape is close to
+  one, which is not known): calm 6.230 → 5.894 (−0.34 ± 0.03, 5.4%), early 7.603 → 7.323 (−0.28 ± 0.51, 3.7%),
+  late 8.257 → 7.755 (−0.50 ± 0.49, 6.1%). **Verdict:** about 5% in combat as an upper bound; a real mask culls
+  later than a scissor and pays for its own draw, so it would save less. Not worth building on top of eye views.
+  #91 was closed unmerged (its branch is kept), and plan item 8 is closed. ([#91-c1], [#91-c2])
+- **Sun shadows on the RESZ path** (`LB_SKIP_SCENE_DEPTH=1`, #89 with dxvk-native #14; live stereo, no eye
+  views, third-person Riverwood walk; pixels more than 8 levels off against the default path, three frames,
+  left / right): 7.66–9.19% / 9.08–10.12% at eye separation 2.24 against 2.7–5.0% between two default runs; at
+  separation 0 it falls to the noise. That path draws the shadows with one full-screen quad that rebuilds
+  positions from each eye's depth with the game's single camera. dxvk-native #17 corrects it per view.
+  ([#92-c3])
+- **Both paths against a per-eye-correct reference** (the default path with `iShadowMaskQuarter=4`, whose mask
+  is drawn per eye; clip-shift stereo, separation 2.24; left / right): the RESZ path with dxvk-native #17
+  5.8–11.4% in both eyes alike, against 3.9–9.3% noise; the plain default path 6.2–11.3% left and 12.0–13.7%
+  right, near-weighted. So without eye views the default path's one-layer mask, drawn with the left eye's
+  camera, misplaces the right eye's sun shadows. ([#92-c4])
+- **With eye views** (the per-view matrices the headset uses): with #71 the default path logs `stereo: shadow
+  mask 1200x825 and its depth-stencil now drawn per eye (two layers)` and matched the reference within noise in
+  both eyes; so did the RESZ path with dxvk-native #17. `iShadowMaskQuarter=4` is then not needed. Measured on
+  the M5; not yet looked at on the headset. ([#92-c5])
+
 <!-- Issue comments cited above -->
 [#21-c2]: https://github.com/twcclegg/skyrim-apple/issues/21#issuecomment-6869056184
 [#21-c3]: https://github.com/twcclegg/skyrim-apple/issues/21#issuecomment-6869156538
@@ -1060,3 +1140,10 @@ Measured with a scripted scene (`coc riverwood`, `bat fpflame`: iron sword and F
 [#42-c44]: https://github.com/twcclegg/skyrim-apple/issues/42#issuecomment-7225563008
 [#42-c45]: https://github.com/twcclegg/skyrim-apple/issues/42#issuecomment-7228572508
 [#42-c46]: https://github.com/twcclegg/skyrim-apple/issues/42#issuecomment-7231174154
+[#42-c47]: https://github.com/twcclegg/skyrim-apple/issues/42#issuecomment-7244093897
+[#42-c48]: https://github.com/twcclegg/skyrim-apple/issues/42#issuecomment-7244265874
+[#91-c1]: https://github.com/twcclegg/skyrim-apple/pull/91#issuecomment-7242761624
+[#91-c2]: https://github.com/twcclegg/skyrim-apple/pull/91#issuecomment-7243150914
+[#92-c3]: https://github.com/twcclegg/skyrim-apple/issues/92#issuecomment-7243806787
+[#92-c4]: https://github.com/twcclegg/skyrim-apple/issues/92#issuecomment-7244064405
+[#92-c5]: https://github.com/twcclegg/skyrim-apple/issues/92#issuecomment-7244181141
