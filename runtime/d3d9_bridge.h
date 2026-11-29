@@ -25,20 +25,39 @@ static inline R bridge_call(T *self, R (STDMETHODCALLTYPE T::*m)(P...), A... a) 
 }
 
 extern int g_d3d_trace, g_bisect, g_d3d_draws;  /* g_d3d_draws: draw calls since the last Present */
+/* LB_SKIP_SCENE_DEPTH (d3d9_bridge.cpp): the game takes its own hardware-depth path (an INTZ depth texture filled
+ * by AMD's RESZ driver hack, which DXVK implements) instead of drawing the scene again into its R32F target. */
+#define D3D_RESZ_CODE 0x7FA05000u                       // SetRenderState(D3DRS_POINTSIZE, this) resolves depth
+void d3d_scene_depth_resz(IDirect3DDevice9 *d);        // after the game's SetRenderState(POINTSIZE, RESZ)
+// an R32F surface was bound as render target 0 (hud_screen.cpp); true: don't take it as the scene depth
+bool d3d_scene_depth_bound(IDirect3DSurface9 *s);
 bool d3d_skip_draw(void);
 void d3d_trace(CPU *c, const char *name, int nargs);
 void d3d_trace_camera(const char *why);  // LB_D3DTRACE: the game's world camera near/far and FOVs at this call
 
 /* LB_PASSES (d3d9_bridge.cpp): draws and primitives per kind of pass, logged at each Present. 0 off, 1 the
  * per-frame "pass" line, 2 also "passdbg" and "fpdbg" lines. The hooks are called only while g_d3d_passes is set:
- * with LB_PASSES, or without logs when the first-person flag is wanted (LB_FP=1, LB_FP_SKIP, LB_STEREO_EYE_UNITS).
- * LB_PASSES_GPU=1 adds "passgpu" lines with GPU ms per class from timestamp queries. */
+ * with LB_PASSES, or without logs when the first-person flag is wanted (LB_FP=1, LB_FP_SKIP, LB_STEREO_EYE_UNITS,
+ * LB_SKIP_CLASS, LB_DEPTH_COPY), or with LB_PASS_STATS (its own lines only).
+ * LB_PASSES_GPU=1 (with LB_PASSES) adds "passgpu" lines with GPU ms per class from timestamp queries. */
 extern int g_d3d_passes;
-void d3d_passes_draw(uint32_t prims);          // every Draw*Primitive*, with its primitive count
+// every Draw*Primitive*, with its primitive count and, for DrawPrimitiveUP / DrawIndexedPrimitiveUP, the vertex
+// stride it passes (-1 for the others)
+void d3d_passes_draw(uint32_t prims, int up_stride);
 void d3d_passes_target(IDirect3DDevice9 *d);   // after the render target 0 or the depth-stencil surface changed
 void d3d_passes_clear(uint32_t flags);         // before a Clear, with its D3DCLEAR_* flags
 void d3d_passes_projection(const float *m);    // SetTransform(D3DTS_PROJECTION), the guest's matrix
 bool hud_screen_in_pass(void);                 // drawing a menu into the second screen's image (hud_screen.cpp)
+/* LB_HIDDEN_DRAWS=1/2 (d3d9_bridge.cpp, diagnostic): each draw inside an occlusion query, so the log says per frame
+ * and pass class how many draws wrote no samples; 2 also draws each depth- or stencil-tested one again first with
+ * those tests and all writes off (its coverage), to tell draws hidden by depth or stencil from draws with nothing on
+ * screen. The hooks are called only while g_hidden_draws is set. */
+extern int g_hidden_draws;
+bool d3d_hidden_probe(void);                          // mode 2: true if the caller is to make the same draw again now
+void d3d_hidden_probe_done(void);                     // ... after that draw
+void d3d_hidden_begin(void);                          // just before the real Draw*Primitive* (not for skipped draws)
+void d3d_hidden_end(void);                            // just after it
+void d3d_hidden_guest_issue(IDirect3DQuery9 *q, uint32_t flags);  // before the game's own IDirect3DQuery9::Issue
 /* First-person draws (arms, weapon, spell hand and its effect; d3d9_bridge.cpp): whether the draw being made is one,
  * and of which kind. C callers: skyrim_first_person_pass() returns the kind, skyrim_first_person_listen(fn) has fn
  * called with the new kind on each change (on the device thread, nullptr to stop). */
