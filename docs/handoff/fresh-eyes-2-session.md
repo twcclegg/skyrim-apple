@@ -75,7 +75,8 @@ EYE_LATE, MAX_FPS 45, WINDOW 1600x1100, REFINE 4, HUD_LAYER 1) plus `LB_FRAMETIM
        - Take damage until blood shows on the screen. Where does it sit: at the HUD's distance, or huge and right
          in front of your eyes? Does it double?
        - If a kill move plays (the camera leaves your head), tilt your head well up or down during it. When
-         control comes back, does the view go where you look at once, or run the wrong way first?
+         control comes back, does the view go where you look at once, or run the wrong way first? Kill moves are
+         random (the last enemy of a fight, mostly melee); if none plays, say so and move on.
    14. **Invert Y (#65, 1 min):** only if you play with it on. Turn it on in the game's settings, close the menu,
        look up and down. Does the view follow at once? If the game hasn't saved the setting yet, the view may run
        to the top or bottom for a couple of seconds before it corrects itself: say if it does, and stop if it is
