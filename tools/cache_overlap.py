@@ -31,7 +31,7 @@ against the other file:
   --normalize   compare with that ignored state cleared first (same caveat: attachment-based only), to see
                 how far two caches written with and without dxvk-native's pipeline normalize agree.
   --show N      print up to N example entries per category (shader SHA-1 prefixes and differing fields,
-                as LB_PIPE_LOG=2 prints them: "name old->new" in hex, A's value first, " dc" when ignored;
+                as LB_PIPE_LOG=2 prints them: "name old->new" in hex, the listed file's value first, " dc" when ignored;
                 swizzle as r | g<<4 | b<<8 | a<<12, a differing binding mask as 0->1).
   --top N       how many of the most common differing fields to list (default 12).
 
@@ -122,7 +122,7 @@ def parse_entry(stage_mask, data, version):
     f = []
     mask_len = 16 if version < 9 else 48   # DxvkBindingMaskV8 (128 bits) / DxvkBindingSet<384>
     if e.compute:
-        f.append(("bindingMask", r.take(mask_len), "state"))
+        f.append(("bindingMask", r.take(mask_len).ljust(48, b"\0"), "state"))
     else:
         e.rp["samples"] = r.u8()
         e.rp["depthFmt"] = r.u8()
@@ -136,7 +136,7 @@ def parse_entry(stage_mask, data, version):
         if any(e.rp["rt%dFmt" % i] and e.rp["rt%dLayout" % i] not in COLOR_LAYOUTS for i in range(NUM_RT)):
             raise ValueError("colour layout DXVK rejects")
 
-        f.append(("bindingMask", r.take(mask_len), "state"))
+        f.append(("bindingMask", r.take(mask_len).ljust(48, b"\0"), "state"))
         ia = r.u16()
         f += [("topology", bits(ia, 0, 4), "state"), ("restart", bits(ia, 4, 1), "state"),
               ("patchVerts", bits(ia, 5, 6), "state")]
@@ -202,8 +202,11 @@ def parse_entry(stage_mask, data, version):
 
 
 def read_cache(path):
-    with open(path, "rb") as fh:
-        data = fh.read()
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+    except OSError as err:
+        sys.exit("%s: %s" % (path, err.strerror or err))
     if len(data) < 12 or data[:4] != b"DXVK":
         sys.exit("%s: not a DXVK state cache (bad magic)" % path)
     version, entry_size = struct.unpack_from("<II", data, 4)
