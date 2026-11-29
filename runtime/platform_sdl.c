@@ -197,11 +197,15 @@ static void head_read_invert(void) {
                             : v ? "on in the game's settings" : "off in the game's settings");
 }
 /* One steered frame of the check. push: the pitch error this frame's vertical motion was sent to close, 0 if none was
- * sent. Two windows in a row in which the pitch moved against the push, or sat still while a large error persisted
- * (held at the game's pitch limit, where a wrong sign drives it), flip the sign. Three in a row in which it moved with
- * the push confirm the sign. A confirmed sign ignores motion against the push (the game lagging a moving head looks
- * like that) and flips only after four windows in a row held at the limit: the player turned Invert Y on or off in
- * the game's menu and the game hasn't saved its settings yet. */
+ * sent. Two windows in a row in which the pitch moved against the push, or sat still at the game's pitch limit while a
+ * large error persisted (where a wrong sign drives it), flip the sign. Three in a row in which it moved with the push
+ * confirm the sign. A confirmed sign ignores motion against the push (the game lagging a moving head looks like that)
+ * and flips only after four windows in a row held at the limit: the player turned Invert Y on or off in the game's
+ * menu and the game hasn't saved its settings yet.
+ * "At the limit" is a pitch past 1.2 rad on the side away from the target. Steering never aims past 1.1, so a wrong
+ * sign is what holds it there. A still pitch anywhere else says nothing about the sign: the game ignores look input in
+ * scripted scenes, kill cams and while the player is ragdolled, with no menu open, and flipping there left the sign
+ * wrong half the time when control came back. */
 static void head_check_invert(int mode, float game_pitch, float err_pitch, float push) {
     if (mode != g_win_mode) { g_win_mode = mode; g_win_n = g_win_agree = g_win_against = 0; }
     if (g_win_n == 0) { g_win_p0 = game_pitch; g_win_err0 = err_pitch; g_win_push = 0; g_win_sent = 0; }
@@ -213,7 +217,8 @@ static void head_check_invert(int mode, float game_pitch, float err_pitch, float
     float tilted = game_pitch - g_win_p0;
     bool moved = fabsf(tilted) > 0.02f;
     bool with = moved && (tilted > 0) == (g_win_push > 0);
-    bool pinned = !moved && g_win_sent >= 15 && fabsf(g_win_err0) > 0.35f && fabsf(err_pitch) > 0.35f
+    bool at_limit = fabsf(game_pitch) > 1.2f && (game_pitch > 0) != (err_pitch > 0);
+    bool pinned = !moved && at_limit && g_win_sent >= 15 && fabsf(g_win_err0) > 0.35f && fabsf(err_pitch) > 0.35f
                   && (g_win_err0 > 0) == (err_pitch > 0);
     if (fabsf(g_win_push) < 0.08f) {  /* too little sent to tell */
         g_win_against = 0;
