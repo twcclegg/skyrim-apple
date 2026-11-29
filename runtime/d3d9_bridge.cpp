@@ -1759,7 +1759,10 @@ static bool depth_copy_draw(void) {
  *  - The late first-person pass still binds the R32F target but draws nothing into it, so the hands' and weapon's
  *    depth is missing from it (seen on the M5 with a sword drawn). Not handled here.
  *  - In stereo the picture changes in both eyes (on the M5 about 18% of pixels by more than 8 levels at a calm
- *    frame, against 2-6% between runs), from the effects reading the INTZ copy; the cause is not traced.
+ *    frame, against 2-6% between runs). Traced to the sun shadows: on this path the game draws their mask as one
+ *    full-screen quad whose pixel shader rebuilds each pixel's position from the depth with the game's single
+ *    camera, so each eye's depth is unprojected with the wrong camera. twcclegg/dxvk-native#17 (LB_STEREO_REBUILD)
+ *    corrects that per view; with it about 2 points over the run-to-run noise are left, in both eyes alike.
  *  - LB_DEPTH_COPY is turned off (passes_init).
  * Our own readers of the R32F target (the immersive compositor's depth via the present tap, LB_SHOT's depth dumps,
  * LB_FP_FLAME_DEPTH) get a copy instead. At the frame's first resolve made with the main pass's depth-stencil bound
@@ -1772,10 +1775,14 @@ static bool depth_copy_draw(void) {
  * first-person pass binds it but draws nothing into it. Our copy costs one more back-buffer-sized R32F texture (two
  * layers with multiview); it is released before Reset and made again at the next copy. With an A8R8G8B8 scene target
  * (bFloatPointRenderTarget=0) no draw is PASS_MAIN, so no resolve matches; that is logged. The copy runs whether or
- * not anything reads it (in the immersive space on the headset something always does).
- * Multiview: the fork's ResolveZ copies only layer 0 until twcclegg/dxvk-native#14 is in the build, so the game's
- * own depth reads see a stale right eye, and the start-up line warns. Remove that warning, and the note in
- * docs/perf/IMMERSIVE_OPTIONS.md, when the dxvk pin includes #14. */
+ * not anything reads it (in the immersive space on the headset something always does). The copy needs the main
+ * pass's depth-stencil at exactly the back buffer's size and not multisampled (dxvk_copy_depth_to_float refuses
+ * anything else): with in-game antialiasing, or a depth-stencil larger than the back buffer, it fails every frame
+ * (logged three times) and the compositor gets no depth. Unlike LB_DEPTH_COPY there is no falling back to the
+ * game's own pass.
+ * Multiview needs two things from the DXVK fork, both in the pinned commit: ResolveZ copies every layer
+ * (twcclegg/dxvk-native#14; before it the game's own depth reads saw a stale right eye), and the sun shadows are
+ * rebuilt per view (twcclegg/dxvk-native#17, above; its LB_STEREO_REBUILD line appears in the log). */
 IDirect3DSurface9 *d3d_scene_depth_target(void);    // hud_screen.cpp
 void d3d_scene_depth_publish(IDirect3DSurface9 *s);  // hud_screen.cpp
 void d3d_scene_depth_reset(void);                    // hud_screen.cpp
@@ -1796,11 +1803,7 @@ static void scene_depth_skip_read(void) {
     g_skip_scene_depth = 0;  // the addresses are TESV 1.9.32's
 #endif
     if (!g_skip_scene_depth) return;
-    const char *mv = getenv("LB_STEREO_MULTIVIEW");
-    // The warning belongs to twcclegg/dxvk-native#14 (ResolveZ copies every layer): drop it once the dxvk pin has it.
-    LOG("LB_SKIP_SCENE_DEPTH: the game resolves its depth buffer (RESZ) instead of drawing the scene again%s",
-        mv && !strcmp(mv, "1") ? "; WARNING: with multiview the game's own depth reads see a stale right eye unless "
-                                 "the DXVK build has twcclegg/dxvk-native#14" : "");
+    LOG("LB_SKIP_SCENE_DEPTH: the game resolves its depth buffer (RESZ) instead of drawing the scene again");
 }
 
 static bool skip_scene_depth(void) {
