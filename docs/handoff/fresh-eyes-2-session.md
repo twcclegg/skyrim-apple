@@ -23,6 +23,26 @@ unpleasant.
 If fe2 can't be installed, use fe1 (`fe1-fc678e26`) as installed, with its known issues: menu models may draw
 without depth, keep **Invert Y off**, and skip steps 3.12 to 3.14.
 
+## Before wearing (about 10 minutes, nobody wearing it)
+
+The seed caches from the M5 (seed v2, recorded on this build: 1,037 state-cache entries, 706 shaders) go in
+`Documents/SkyrimNative/seed` on the device, with Thomas's OK. This is the first launch with a seed in place and
+the first with #69's startup shader creation next to it, so the first launch compiles every pipeline in the
+merged cache. Do that launch before the sitting, not during it:
+
+1. Copy the headset's own `Skyrim.dxvk-cache` and `Skyrim.dxso-cache` out of the saves folder first, to the M1
+   only (they are game-derived: never in a repository or a post). The merge writes into them and has only been
+   run on test files.
+2. Install fe2, put the seed in place, launch with `LB_PIPE_LOG=2`, load Riverwood and leave it standing.
+3. In the log: one `native: seed: <n> of <m> entries from <seed> added to <cache> (now <k>)` line per seed file,
+   then DXVK's last `pipe cache drained: … ms after start` line. Note that time and the thermal state. Remove
+   `LB_PIPE_LOG` again for the sitting.
+4. Quit, and let the headset cool before the sitting.
+
+If a seed line says a file was skipped, or the launch misbehaves, put the copied caches back and run the sitting
+with `LB_SEED=0`. Say in the results which way it went: freezes in step 3 mean something different with a seed
+than without.
+
 Base settings: the play preset now on the device (IMMERSIVE_HEAD, EYE_UNITS 2.24, MULTIVIEW, PRESENT, EYE_VIEWS,
 EYE_LATE, MAX_FPS 45, WINDOW 1600x1100, REFINE 4, HUD_LAYER 1) plus `LB_FRAMETIMES=1` for the log. Remove
 `LB_FRAMETIMES` after the session.
@@ -107,5 +127,7 @@ These need only the device on power, cool and kept awake, with Thomas's OK to us
   then a warm one. Read the warm launch's `pipe compiled at draw` count, its `pipe miss:` kinds, the
   `pipe cache drained` frame and the frames over 40 ms; and the app's memory after the replay.
 - #71's cost: the GPU time of a Riverwood run with and without `LB_STEREO_MASK=0` (0.45 ms on the Mac).
-- A seed state cache from the Mac (#95 is merged: files in `Documents/SkyrimNative/seed` are merged in at launch)
-  against the headset's own (needs Thomas's OK to move caches).
+- After the sitting, with Thomas's OK: copy the headset's state cache (now recorded on fe2) to the M1 and run
+  `tools/cache_overlap.py` against seed v2. Against the headset's older cache (recorded on fe1) the seed had 683
+  of its 983 stereo entries exactly, with 224 near misses; a cache from the same build says whether those were
+  the build or the scene.
