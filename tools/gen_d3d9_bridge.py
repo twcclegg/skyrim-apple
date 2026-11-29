@@ -131,6 +131,15 @@ VOID_RET = {"PreLoad", "GenerateMipSubLevels"}
 
 # The argument holding the primitive count of each draw call, for LB_PASSES (d3d_passes_draw).
 DRAW_PRIMS = {"DrawPrimitive": 3, "DrawIndexedPrimitive": 6, "DrawPrimitiveUP": 2, "DrawIndexedPrimitiveUP": 4}
+# The argument holding VertexStreamZeroStride of the draws that pass their vertices directly (stream 0 is not
+# used, and DXVK clears it after them), for LB_PASS_STATS; -1 for the others.
+DRAW_UP_STRIDE = {"DrawPrimitiveUP": 4, "DrawIndexedPrimitiveUP": 8}
+
+
+def draw_call_args(args):
+    """The host call's arguments for a draw call (its specs use only u, i and p)."""
+    conv = {"u": "ARG(%d)", "i": "(INT)ARG(%d)", "p": "GPTR(ARG(%d))"}
+    return [conv[a] % (k + 1) for k, a in enumerate(args)]
 
 
 def gen():
@@ -165,12 +174,23 @@ def gen():
             if name.startswith("Draw") and not name.endswith("Patch"):
                 o.append("    g_d3d_draws++;")
                 o.append("    if (g_d3d_fp) d3d_fp_draw();")
-                o.append("    if (g_d3d_passes) d3d_passes_draw(ARG(%d));" % DRAW_PRIMS[name])
+                up = "(int)ARG(%d)" % DRAW_UP_STRIDE[name] if name in DRAW_UP_STRIDE else "-1"
+                o.append("    if (g_d3d_passes) d3d_passes_draw(ARG(%d), %s);" % (DRAW_PRIMS[name], up))
                 if name == "DrawIndexedPrimitive":
                     o.append("    if (g_fp_flame) d3d_fp_flame_draw(self, 1, ARG(1), ARG(2), ARG(3), ARG(4), ARG(5), ARG(6));")
                 elif name == "DrawPrimitive":
                     o.append("    if (g_fp_flame) d3d_fp_flame_draw(self, 0, ARG(1), ARG(2), ARG(3), 0, 0, 0);")
                 o.append("    if (g_bisect && d3d_skip_draw()) { RET(0, %d); return; }" % (len(args) + 1))
+                # LB_HIDDEN_DRAWS: the draw inside an occlusion query (d3d_hidden_begin / d3d_hidden_end), and with
+                # LB_HIDDEN_DRAWS=2 first the same draw with depth test and writes off, for its coverage
+                o.append("    if (g_hidden_draws && d3d_hidden_probe()) {")
+                o.append("        bridge_call(self, &%s::%s, %s);" % (iface, name, ", ".join(draw_call_args(args))))
+                o.append("        d3d_hidden_probe_done();")
+                o.append("    }")
+                o.append("    if (g_hidden_draws) d3d_hidden_begin();")
+            if iface == "IDirect3DQuery9" and name == "Issue":
+                # LB_HIDDEN_DRAWS: draws made while one of the game's own occlusion queries is open are not wrapped
+                o.append("    if (g_hidden_draws) d3d_hidden_guest_issue(self, ARG(1));")
             call = []
             post = []
             for k, a in enumerate(args):
@@ -203,7 +223,12 @@ def gen():
                 o.append("")
                 continue
             o.append("    auto r = bridge_call(self, &%s::%s%s%s);" % (iface, name, ", " if call else "", ", ".join(call)))
+            if name.startswith("Draw") and not name.endswith("Patch"):
+                o.append("    if (g_hidden_draws) d3d_hidden_end();")
             o.extend(post)
+            if iface == "IDirect3DDevice9" and name == "SetRenderState":
+                # LB_SKIP_SCENE_DEPTH: the game resolved its depth buffer into its INTZ texture (AMD's RESZ hack)
+                o.append("    if (ARG(1) == D3DRS_POINTSIZE && ARG(2) == D3D_RESZ_CODE) d3d_scene_depth_resz(self);")
             o.append("    RET((uint32_t)r, %d);" % (len(args) + 1))
             o.append("}")
             o.append("")
