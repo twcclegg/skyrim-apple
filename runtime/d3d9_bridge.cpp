@@ -1083,9 +1083,9 @@ static bool depth_copy_draw(void) {
  * anything else): with in-game antialiasing, or a depth-stencil larger than the back buffer, it fails every frame
  * (logged three times) and the compositor gets no depth. Unlike LB_DEPTH_COPY there is no falling back to the
  * game's own pass.
- * Multiview: the fork's ResolveZ copies only layer 0 until twcclegg/dxvk-native#14 is in the build, so the game's
- * own depth reads see a stale right eye, and the sun shadows need twcclegg/dxvk-native#17 (above); the start-up
- * line warns. Remove that warning, and the note in docs/perf/IMMERSIVE_OPTIONS.md, when the dxvk pin includes both. */
+ * Multiview needs two things from the DXVK fork, both in the pinned commit: ResolveZ copies every layer
+ * (twcclegg/dxvk-native#14; before it the game's own depth reads saw a stale right eye), and the sun shadows are
+ * rebuilt per view (twcclegg/dxvk-native#17, above; its LB_STEREO_REBUILD line appears in the log). */
 IDirect3DSurface9 *d3d_scene_depth_target(void);    // hud_screen.cpp
 void d3d_scene_depth_publish(IDirect3DSurface9 *s);  // hud_screen.cpp
 void d3d_scene_depth_reset(void);                    // hud_screen.cpp
@@ -1106,13 +1106,7 @@ static void scene_depth_skip_read(void) {
     g_skip_scene_depth = 0;  // the addresses are TESV 1.9.32's
 #endif
     if (!g_skip_scene_depth) return;
-    const char *mv = getenv("LB_STEREO_MULTIVIEW");
-    // The warning belongs to twcclegg/dxvk-native#14 (ResolveZ copies every layer) and #17 (the sun shadows per
-    // eye): drop it once the dxvk pin has both.
-    LOG("LB_SKIP_SCENE_DEPTH: the game resolves its depth buffer (RESZ) instead of drawing the scene again%s",
-        mv && !strcmp(mv, "1") ? "; WARNING: with multiview the game's own depth reads see a stale right eye and the "
-                                 "sun shadows are misplaced per eye unless the DXVK build has twcclegg/dxvk-native#14 "
-                                 "and #17" : "");
+    LOG("LB_SKIP_SCENE_DEPTH: the game resolves its depth buffer (RESZ) instead of drawing the scene again");
 }
 
 static bool skip_scene_depth(void) {
