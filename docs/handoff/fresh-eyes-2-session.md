@@ -1,14 +1,27 @@
 # Headset session "fresh-eyes-2": the parts that need a wearer
 
-About 35 minutes **worn**, on a 60 W or larger adapter. fresh-eyes-1 ran unattended on 28 Nov, so only its timing
+About 45 minutes **worn**, on a 60 W or larger adapter. fresh-eyes-1 ran unattended on 28 Nov, so only its timing
 and log steps happened (results on #42). Everything below needs someone looking. Stop at once if anything is
 unpleasant.
 
 ## Build
 
-The M1's combined build with the fixes from the 27–28 Nov reviews, if it is ready and passed its Mac checks:
-#66 (interface depth-stencil), #65 (head steering with Invert Y), #85 (HUD scale). Otherwise fe1 (`fe1-fc678e26`)
-as installed, with its known issues: menu models may draw without depth (#66), keep **Invert Y off** (#65).
+`fe2-057687ea`, staged on the M1 (`~/SkyrimAVP/engines/fe2-057687ea`), installed when the sitting starts.
+
+- skyrim-apple `headset/fresh-eyes-2` = 057687ea: main after the 28 Nov merge round (0eb806e, which has #66 and
+  #85, the flat HUD layer and its scale) plus the open pull requests this sitting is for: #71 and #72 (the sun
+  shadows, bloom and distance blur drawn per eye), #75 and #76 (the combat blur and the screen blood in stereo),
+  #65 (head steering, Invert Y read from the game's settings), #69 and #74 (shader cache at startup, pipeline
+  misses; nothing to look at, see the unattended list).
+- dxvk-native `headset/fresh-eyes-2` = 9b677060: a4797afd plus #9, #8, #10 and #11.
+- Left out: #64, #73, dxvk-native #12.
+- Checked on the Mac before staging: Release build, visionOS engine and signed app; Riverwood in stereo (the
+  right eye scores 2.19 and 1.61 against its reference, about 15 on main); the boss fight; #65's sweeps at 45 fps
+  with Invert Y off and on, mouse and stick. Not run on the Mac: the HUD layer together with #72's per-eye
+  bloom (step 3.1 covers it).
+
+If fe2 can't be installed, use fe1 (`fe1-fc678e26`) as installed, with its known issues: menu models may draw
+without depth, keep **Invert Y off**, and skip steps 3.12 to 3.14.
 
 Base settings: the play preset now on the device (IMMERSIVE_HEAD, EYE_UNITS 2.24, MULTIVIEW, PRESENT, EYE_VIEWS,
 EYE_LATE, MAX_FPS 45, WINDOW 1600x1100, REFINE 4, HUD_LAYER 1) plus `LB_FRAMETIMES=1` for the log. Remove
@@ -29,10 +42,16 @@ EYE_LATE, MAX_FPS 45, WINDOW 1600x1100, REFINE 4, HUD_LAYER 1) plus `LB_FRAMETIM
    - e. c plus `LB_IMMERSIVE_MOTION=1`, walking forward and strafing. Smoother or worse than c?
    - Skip arm b (c without the grid): unattended it presented at 45 Hz steadily, so it would judder.
 3. **Play probe (20 min, best arm from step 2).** One line each.
-   1. HUD: can you read the compass, the health bar and a subtitle without strain? Where do they sit?
-   2. Open the inventory, the map, a book and a lock. Readable? Comfortable? Do 3D items look right?
-   3. Talk to one NPC and loot one container. Does the view flicker going through a door?
-   4. Turn with the stick for 30 seconds, then walk and strafe. Any queasiness?
+   1. HUD: can you read the compass, the health bar and a subtitle without strain? Where do they sit? Is there
+      glow or haze over the HUD, or is any of it missing?
+   2. Open the inventory, the map, a book and a lock. Readable? Comfortable? Do 3D items look right? **In each,
+      is the world behind the menu still there and still in depth?** (#75: if the whole picture goes flat, jumps
+      onto the HUD's plane or vanishes in one of them, say which menu.)
+   3. Talk to one NPC, trade with one and loot one container: the same question in each. Does the view flicker
+      going through a door?
+   4. Turn with the stick for 30 seconds, then walk and strafe. Any queasiness? (#65) Look up, down and quickly
+      to each side: does the view follow your head without lagging or overshooting? Does it ever drift or run
+      off up or down on its own?
    5. Toggle third person and turn your head. Stop at once if it is unpleasant.
    6. Shoot a bow at a far target. Is the crosshair doubled?
    7. Sound: stand by running water and turn your head 90°. Where does the sound come from?
@@ -40,10 +59,27 @@ EYE_LATE, MAX_FPS 45, WINDOW 1600x1100, REFINE 4, HUD_LAYER 1) plus `LB_FRAMETIM
       does the game come back and resume? Then hold the Crown to recenter.
    9. Look down at your hands and the controller. Press each button while looking around. Any rumble?
    10. Take the headset off for 30 seconds and put it back on.
-   11. **Shadows (#92, 1 min):** in sunlight, look at the leaf shadows on the ground a few steps ahead. Close one
-       eye, then the other. Does a patch move against a stone or tuft next to it? With both eyes open, painted on
-       the ground or floating? (Measured on the Mac: with eye views the default path's shadows are right in both
-       eyes, so this should look fine.)
+   11. **Shadows (#71, #92, 1 min):** in sunlight, look at the leaf shadows on the ground a few steps ahead. Close
+       one eye, then the other. Does a patch move against a stone or tuft next to it? With both eyes open, painted
+       on the ground or floating? (This build draws the shadow mask for each eye. On the Mac that puts the right
+       eye's shadows in the right places; without it they are the left eye's.)
+   12. **Glare and distance blur (#72, 1 min):** look at near trees against the bright sky, then at the far hills.
+       Close one eye, then the other. Is there a faint second copy of a tree, or sky showing through a trunk, in
+       either eye? With both open, does the glow sit on the things it belongs to? (Without #72 the right eye gets
+       the left eye's glow and blur, shifted.)
+       Only if there is time, relaunch with `LB_STEREO_MASK=0 LB_STEREO_POST=0` and repeat 11 and 12: that is main
+       today. One sentence on the difference.
+   13. **Combat (#75, #76, #65, 4 min):** fight something on the road out of Riverwood.
+       - When the picture blurs (a hit taken, a power attack), does the world stay in depth, or does the whole
+         picture shift, double or go flat for that moment?
+       - Take damage until blood shows on the screen. Where does it sit: at the HUD's distance, or huge and right
+         in front of your eyes? Does it double?
+       - If a kill move plays (the camera leaves your head), tilt your head well up or down during it. When
+         control comes back, does the view go where you look at once, or run the wrong way first?
+   14. **Invert Y (#65, 1 min):** only if you play with it on. Turn it on in the game's settings, close the menu,
+       look up and down. Does the view follow at once? If the game hasn't saved the setting yet, the view may run
+       to the top or bottom for a couple of seconds before it corrects itself: say if it does, and stop if it is
+       unpleasant. Turn it back as you prefer.
 4. **One HUD screenshot** in Riverwood (top button + Digital Crown). Keep it private; describe where the compass
    and bars sit, for #85.
 
@@ -55,7 +91,10 @@ EYE_LATE, MAX_FPS 45, WINDOW 1600x1100, REFINE 4, HUD_LAYER 1) plus `LB_FRAMETIM
 | 2d | Whether frame repeat is usable: half the compositor cost per game frame, less power |
 | 2e | Whether movement extrapolation is worth finishing |
 | 3 | The comfort and menu work (snap turn, cameras, menus, audio mode, recenter) |
-| 3.11 | Whether #92 needs anything on the default path (expected: no) |
+| 3.2, 3.3 | Whether #75 is safe in the menus no test scenario opens (map, dialogue, barter, lock) |
+| 3.4, 3.13, 3.14 | Whether #65 merges |
+| 3.11, 3.12 | Whether #71 and #72 merge, and whether #92 needs anything more |
+| 3.13 | Whether #75 and #76 merge |
 | 4 | #85's HUD placement |
 
 ## Unattended, any time (no wearer)
@@ -63,4 +102,9 @@ EYE_LATE, MAX_FPS 45, WINDOW 1600x1100, REFINE 4, HUD_LAYER 1) plus `LB_FRAMETIM
 These need only the device on power, cool and kept awake, with Thomas's OK to use it:
 - The boss fight again on a cache that has seen it (the 12 s freeze at frame 8023 was a first sight of about 60
   stereo pipelines).
-- A seed state cache from the Mac, once built, against the headset's own (needs Thomas's OK to move caches).
+- #69 and #74 (in this build): the same scripted run twice with `LB_PIPE_LOG=2 LB_HITCH_MS=40`, a cold launch
+  then a warm one. Read the warm launch's `pipe compiled at draw` count, its `pipe miss:` kinds, the
+  `pipe cache drained` frame and the frames over 40 ms; and the app's memory after the replay.
+- #71's cost: the GPU time of a Riverwood run with and without `LB_STEREO_MASK=0` (0.45 ms on the Mac).
+- A seed state cache from the Mac (#95 is merged: files in `Documents/SkyrimNative/seed` are merged in at launch)
+  against the headset's own (needs Thomas's OK to move caches).
